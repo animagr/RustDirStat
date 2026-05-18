@@ -12,6 +12,12 @@
   <em>"Shows where all your disk space has gone and helps you clean it up."</em>
 </p>
 
+[![Version](https://img.shields.io/github/v/release/animagr/RustDirStat)](https://github.com/animagr/RustDirStat/releases)
+[![License](https://img.shields.io/badge/license-GPLv3-green.svg)](LICENSE)
+![GitHub last commit](https://img.shields.io/github/last-commit/animagr/RustDirStat/main)
+![GitHub commit activity](https://img.shields.io/github/commit-activity/m/animagr/RustDirStat/main)
+![GitHub Issues](https://img.shields.io/github/issues/animagr/RustDirStat)
+
 ---
 
 **RustDirStat** is a graphical disk usage analyzer for Windows, inspired by [WinDirStat](https://windirstat.net/). It provides a cushion-shaded treemap visualization that makes it easy to see which files and folders are consuming your disk space.
