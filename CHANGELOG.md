@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-05-29
+
+### Added
+
+- Integration tests covering the pure-computation layers: squarified layout invariants
+  and hit-testing, extension-index aggregation/ordering, and the cushion shader's output
+  contract, plus a shared tree fixture under `tests/` (which is no longer git-ignored).
+
 ## [0.1.1] - 2026-05-28
 
 ### Changed
@@ -49,6 +57,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Command-line `scan` subcommand (prints total size and top-N extensions) and `render`
   subcommand (writes a treemap to a PNG).
 
-[unreleased]: https://github.com/animagr/RustDirStat/compare/v0.1.1...HEAD
+[unreleased]: https://github.com/animagr/RustDirStat/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/animagr/RustDirStat/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/animagr/RustDirStat/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/animagr/RustDirStat/releases/tag/v0.1.0

@@ -1,6 +1,6 @@
 [package]
 name = "rustdirstat"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "WinDirStat-style disk analyzer with cushion treemap visualization"
 license = "GPL-3.0"
