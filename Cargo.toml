@@ -2,7 +2,6 @@
 name = "rustdirstat"
 version = "0.1.1"
 edition = "2021"
-rust-version = "1.82"
 description = "WinDirStat-style disk analyzer with cushion treemap visualization"
 license = "GPL-3.0"
 

@@ -9,14 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Minimum supported Rust version raised to 1.82 (the code already relied on
-  `Option::is_none_or`, stabilized in 1.82, so builds on 1.75–1.81 were broken).
+- Dropped the fixed minimum-supported-Rust-version pin; the project now targets the
+  current stable toolchain (the previous `rust-version` claims of 1.75 and 1.82 were
+  both below what the code and dependency tree actually require).
 - Cleaned up the codebase against `clippy` (let-else, `map_or`, inlined format args,
   `&Path` parameters, doc sections, etc.) and allowed the unavoidable numeric-cast
   lints in the pixel/treemap math; `cargo clippy --all-targets` is now warning-free.
 - Enabled the `clippy::all` lint group and added a GitHub Actions CI workflow that runs
-  `cargo fmt --check`, `clippy -D warnings`, build, and tests on every push and PR, so
-  lint regressions fail the build instead of accumulating.
+  `cargo fmt --check`, `clippy -D warnings`, build, and tests on stable Rust for every
+  push and PR, so lint regressions fail the build instead of accumulating.
 
 ### Fixed
 

@@ -15,9 +15,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Pin to the crate's declared MSRV (rust-version in Cargo.toml).
-      - name: Install Rust 1.82 toolchain
-        uses: dtolnay/rust-toolchain@1.82
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
