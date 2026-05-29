@@ -48,7 +48,7 @@ See the [Releases](https://github.com/animagr/rustdirstat/releases) page for pre
 
 ### Build from Source
 
-Requires [Rust](https://rustup.rs/) 1.75 or later.
+Requires [Rust](https://rustup.rs/) 1.82 or later.
 
 ```bash
 # Clone the repository

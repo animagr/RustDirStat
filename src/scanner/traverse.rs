@@ -42,6 +42,8 @@ impl Default for EntryData {
     }
 }
 
+// Debug intentionally omits `mtime` and `is_dir` to keep output concise.
+#[allow(clippy::missing_fields_in_debug)]
 impl fmt::Debug for EntryData {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EntryData")
@@ -68,6 +70,7 @@ impl Default for Traversal {
 }
 
 impl Traversal {
+    #[must_use]
     pub fn new() -> Self {
         let mut tree = Tree::new();
         let root_index = tree.add_node(EntryData::default());
@@ -79,6 +82,7 @@ impl Traversal {
         }
     }
 
+    #[must_use]
     pub fn recompute_node_size(&self, node_index: TreeIndex) -> u128 {
         self.tree
             .neighbors_directed(node_index, Direction::Outgoing)
@@ -86,6 +90,7 @@ impl Traversal {
             .sum()
     }
 
+    #[must_use]
     pub fn is_costly(&self) -> bool {
         self.cost.is_none_or(|d| d.as_secs_f32() > 10.0)
     }
@@ -187,6 +192,11 @@ pub struct BackgroundTraversal {
 }
 
 impl BackgroundTraversal {
+    /// Spawns the background walker thread and returns a handle whose `event_rx`
+    /// streams [`TraversalEvent`]s until traversal finishes.
+    ///
+    /// # Errors
+    /// Returns an error if the `rustdirstat-walk` worker thread cannot be spawned.
     pub fn start(
         root_idx: TreeIndex,
         walk_options: &WalkOptions,
@@ -201,20 +211,16 @@ impl BackgroundTraversal {
                 let walk_options = walk_options.clone();
                 let mut io_errors: u64 = 0;
                 move || {
-                    for root_path in input.into_iter() {
+                    for root_path in input {
                         tracing::info!("Walking {:?}", root_path);
-                        let device_id = match crossdev::init(root_path.as_ref()) {
-                            Ok(id) => id,
-                            Err(_) => {
-                                io_errors += 1;
-                                continue;
-                            }
+                        let Ok(device_id) = crossdev::init(root_path.as_ref()) else {
+                            io_errors += 1;
+                            continue;
                         };
 
                         let root_path = Arc::new(root_path);
-                        for entry in walk_options
-                            .iter_from_path(root_path.as_ref(), device_id, skip_root)
-                            .into_iter()
+                        for entry in
+                            walk_options.iter_from_path(root_path.as_ref(), device_id, skip_root)
                         {
                             if entry_tx
                                 .send(TraversalEvent::Entry(
@@ -252,6 +258,10 @@ impl BackgroundTraversal {
         })
     }
 
+    // Single-pass fold of one streamed event into the tree (depth tracking + directory
+    // size rollup), ported largely intact from the dua-cli fork; kept as one function to
+    // stay close to upstream and ease rebasing.
+    #[allow(clippy::too_many_lines)]
     pub fn integrate_traversal_event(
         &mut self,
         traversal: &mut Traversal,
@@ -261,135 +271,134 @@ impl BackgroundTraversal {
             TraversalEvent::Entry(entry, root_path, device_id) => {
                 self.stats.entries_traversed += 1;
                 let mut data = EntryData::default();
-                match entry {
-                    Ok(mut entry) => {
-                        if self.skip_root {
-                            entry.depth -= 1;
-                            data.name = entry.file_name.into();
+                if let Ok(mut entry) = entry {
+                    if self.skip_root {
+                        entry.depth -= 1;
+                        data.name = entry.file_name.into();
+                    } else {
+                        data.name = if entry.depth < 1 && self.use_root_path {
+                            (*root_path).clone()
                         } else {
-                            data.name = if entry.depth < 1 && self.use_root_path {
-                                (*root_path).clone()
-                            } else {
-                                entry.file_name.into()
-                            };
-                        }
+                            entry.file_name.into()
+                        };
+                    }
 
-                        let mut file_size = 0u128;
-                        let mut mtime: SystemTime = UNIX_EPOCH;
-                        let mut file_count = 0u64;
-                        match &entry.client_state {
-                            Some(Ok(m)) => {
-                                if self.walk_options.count_hard_links
-                                    || self.inodes.add(m)
-                                        && (self.walk_options.cross_filesystems
-                                            || crossdev::is_same_device(device_id, m))
-                                {
-                                    file_count = 1;
-                                    if self.walk_options.apparent_size {
-                                        file_size = m.len() as u128;
-                                    } else {
-                                        file_size = size_on_disk(&entry.parent_path, &data.name, m)
-                                            .unwrap_or_else(|_| {
-                                                self.stats.io_errors += 1;
-                                                data.metadata_io_error = true;
-                                                0
-                                            })
-                                            as u128;
-                                    }
+                    let mut file_size = 0u128;
+                    let mut mtime: SystemTime = UNIX_EPOCH;
+                    let mut file_count = 0u64;
+                    match &entry.client_state {
+                        Some(Ok(m)) => {
+                            if self.walk_options.count_hard_links
+                                || self.inodes.add(m)
+                                    && (self.walk_options.cross_filesystems
+                                        || crossdev::is_same_device(device_id, m))
+                            {
+                                file_count = 1;
+                                if self.walk_options.apparent_size {
+                                    file_size = m.len() as u128;
                                 } else {
-                                    data.entry_count = Some(0);
-                                    data.is_dir = true;
+                                    file_size = size_on_disk(&entry.parent_path, &data.name, m)
+                                        .unwrap_or_else(|_| {
+                                            self.stats.io_errors += 1;
+                                            data.metadata_io_error = true;
+                                            0
+                                        }) as u128;
                                 }
-
-                                match m.modified() {
-                                    Ok(modified) => mtime = modified,
-                                    Err(_) => {
-                                        self.stats.io_errors += 1;
-                                        data.metadata_io_error = true;
-                                    }
-                                }
+                            } else {
+                                data.entry_count = Some(0);
+                                data.is_dir = true;
                             }
-                            Some(Err(_)) => {
+
+                            if let Ok(modified) = m.modified() {
+                                mtime = modified;
+                            } else {
                                 self.stats.io_errors += 1;
                                 data.metadata_io_error = true;
                             }
-                            None => {}
                         }
+                        Some(Err(_)) => {
+                            self.stats.io_errors += 1;
+                            data.metadata_io_error = true;
+                        }
+                        None => {}
+                    }
 
-                        match (entry.depth, self.previous_depth) {
-                            (n, p) if n > p => {
-                                self.directory_info_per_depth_level
-                                    .push(self.current_directory_at_depth);
-                                self.current_directory_at_depth = EntryInfo {
-                                    size: file_size,
-                                    entries_count: Some(file_count),
-                                };
-                                self.parent_node_size_per_depth_level
-                                    .push(self.previous_node_size);
-                                self.parent_node_idx = self.previous_node_idx;
-                                self.parent_node_size = self.previous_node_size;
-                            }
-                            (n, p) if n < p => {
-                                for _ in n..p {
-                                    set_entry_info_or_panic(
-                                        &mut traversal.tree,
-                                        self.parent_node_idx,
-                                        self.parent_node_size,
-                                        self.current_directory_at_depth,
-                                    );
-                                    let dir_info =
-                                        pop_or_panic(&mut self.directory_info_per_depth_level);
-                                    self.current_directory_at_depth.size += dir_info.size;
-                                    self.current_directory_at_depth.add_count(&dir_info);
-                                    self.parent_node_idx =
-                                        parent_or_panic(&mut traversal.tree, self.parent_node_idx);
-                                    self.parent_node_size =
-                                        pop_or_panic(&mut self.parent_node_size_per_depth_level);
-                                }
-                                self.current_directory_at_depth.size += file_size;
-                                *self
-                                    .current_directory_at_depth
-                                    .entries_count
-                                    .get_or_insert(0) += file_count;
+                    match (entry.depth, self.previous_depth) {
+                        (n, p) if n > p => {
+                            self.directory_info_per_depth_level
+                                .push(self.current_directory_at_depth);
+                            self.current_directory_at_depth = EntryInfo {
+                                size: file_size,
+                                entries_count: Some(file_count),
+                            };
+                            self.parent_node_size_per_depth_level
+                                .push(self.previous_node_size);
+                            self.parent_node_idx = self.previous_node_idx;
+                            self.parent_node_size = self.previous_node_size;
+                        }
+                        (n, p) if n < p => {
+                            for _ in n..p {
                                 set_entry_info_or_panic(
                                     &mut traversal.tree,
                                     self.parent_node_idx,
                                     self.parent_node_size,
                                     self.current_directory_at_depth,
                                 );
+                                let dir_info =
+                                    pop_or_panic(&mut self.directory_info_per_depth_level);
+                                self.current_directory_at_depth.size += dir_info.size;
+                                self.current_directory_at_depth.add_count(&dir_info);
+                                self.parent_node_idx =
+                                    parent_or_panic(&mut traversal.tree, self.parent_node_idx);
+                                self.parent_node_size =
+                                    pop_or_panic(&mut self.parent_node_size_per_depth_level);
                             }
-                            _ => {
-                                self.current_directory_at_depth.size += file_size;
-                                *self
-                                    .current_directory_at_depth
-                                    .entries_count
-                                    .get_or_insert(0) += file_count;
-                            }
-                        };
+                            self.current_directory_at_depth.size += file_size;
+                            *self
+                                .current_directory_at_depth
+                                .entries_count
+                                .get_or_insert(0) += file_count;
+                            set_entry_info_or_panic(
+                                &mut traversal.tree,
+                                self.parent_node_idx,
+                                self.parent_node_size,
+                                self.current_directory_at_depth,
+                            );
+                        }
+                        _ => {
+                            self.current_directory_at_depth.size += file_size;
+                            *self
+                                .current_directory_at_depth
+                                .entries_count
+                                .get_or_insert(0) += file_count;
+                        }
+                    }
 
-                        data.mtime = mtime;
-                        data.size = file_size;
+                    data.mtime = mtime;
+                    data.size = file_size;
+                    let entry_index = traversal.tree.add_node(data);
+                    traversal
+                        .tree
+                        .add_edge(self.parent_node_idx, entry_index, ());
+                    self.previous_node_idx = entry_index;
+                    self.previous_node_size = file_size;
+                    self.previous_depth = entry.depth;
+                } else {
+                    if self.previous_depth == 0 {
+                        data.name.clone_from(&(*root_path));
                         let entry_index = traversal.tree.add_node(data);
                         traversal
                             .tree
                             .add_edge(self.parent_node_idx, entry_index, ());
-                        self.previous_node_idx = entry_index;
-                        self.previous_node_size = file_size;
-                        self.previous_depth = entry.depth;
                     }
-                    Err(_) => {
-                        if self.previous_depth == 0 {
-                            data.name.clone_from(&(*root_path));
-                            let entry_index = traversal.tree.add_node(data);
-                            traversal
-                                .tree
-                                .add_edge(self.parent_node_idx, entry_index, ());
-                        }
-                        self.stats.io_errors += 1;
-                    }
+                    self.stats.io_errors += 1;
                 }
 
-                if self.throttle.as_ref().is_some_and(|t| t.can_update()) {
+                if self
+                    .throttle
+                    .as_ref()
+                    .is_some_and(super::walk::Throttle::can_update)
+                {
                     return Some(false);
                 }
             }

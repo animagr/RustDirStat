@@ -14,7 +14,10 @@ impl InodeFilter {
         self.add_dev_inode((metadata.dev(), metadata.ino()), metadata.nlink())
     }
 
+    // Takes `&mut self` to mirror the Unix implementation's signature, even though the
+    // Windows stub keeps no state.
     #[cfg(windows)]
+    #[allow(clippy::unused_self)]
     pub fn add(&mut self, _metadata: &std::fs::Metadata) -> bool {
         // Windows hardlink detection requires unstable `windows_by_handle` feature.
         // For stable Rust, we count all files (no hardlink deduplication).

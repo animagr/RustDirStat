@@ -1,13 +1,15 @@
 use crate::fsops::{delete_recursive, trash_path};
 use crate::model::extension_index::{build_extension_index, ExtensionIndex};
 use crate::scanner::{BackgroundTraversal, Traversal, TraversalStats, TreeIndex, WalkOptions};
-use crate::treemap::{get_palette, hit_test, render_cushions, squarify, CushionOptions, Rect, Tile};
+use crate::treemap::{
+    get_palette, hit_test, render_cushions, squarify, CushionOptions, Rect, Tile,
+};
 use crate::FALLBACK_COLOR;
 
 use eframe::egui;
 use petgraph::Direction;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -28,7 +30,6 @@ enum ScanState {
     Scanning {
         bg: BackgroundTraversal,
         traversal: Traversal,
-        last_update: Instant,
     },
     PartialRescan {
         bg: BackgroundTraversal,
@@ -36,7 +37,6 @@ enum ScanState {
         main_traversal: Traversal,
         target_node: TreeIndex,
         ext_index: ExtensionIndex,
-        last_update: Instant,
     },
     Complete {
         traversal: Traversal,
@@ -51,9 +51,14 @@ pub struct RustDirStatApp {
     scan_state: ScanState,
     current_path: Option<PathBuf>,
     treemap_texture: Option<egui::TextureHandle>,
+    /// Cached cushion-shaded RGBA pixels without the selection highlight, so a
+    /// selection-only change can re-overlay the highlight without re-shading.
+    base_pixels: Option<Vec<u8>>,
     tiles: Vec<Tile>,
     palette: Vec<[u8; 3]>,
     last_size: (u32, u32),
+    pending_size: (u32, u32),
+    resize_started: Instant,
     status_message: String,
     selected_node: Option<TreeIndex>,
     prev_selected_node: Option<TreeIndex>,
@@ -70,9 +75,12 @@ impl Default for RustDirStatApp {
             scan_state: ScanState::Idle,
             current_path: None,
             treemap_texture: None,
+            base_pixels: None,
             tiles: Vec::new(),
             palette: get_palette(),
             last_size: (0, 0),
+            pending_size: (0, 0),
+            resize_started: Instant::now(),
             status_message: String::from("Ready. Click 'Open Folder' to scan a directory."),
             selected_node: None,
             prev_selected_node: None,
@@ -86,6 +94,7 @@ impl Default for RustDirStatApp {
 }
 
 impl RustDirStatApp {
+    #[must_use]
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         Self::default()
     }
@@ -94,30 +103,36 @@ impl RustDirStatApp {
         let opts = WalkOptions::default();
         let traversal = Traversal::new();
 
-        match BackgroundTraversal::start(traversal.root_index, &opts, vec![path.clone()], false, true)
-        {
+        match BackgroundTraversal::start(
+            traversal.root_index,
+            &opts,
+            vec![path.clone()],
+            false,
+            true,
+        ) {
             Ok(bg) => {
                 self.current_path = Some(path);
                 self.treemap_texture = None;
+                self.base_pixels = None;
                 self.tiles.clear();
                 self.selected_node = None;
                 self.expanded_nodes.clear();
-                self.scan_state = ScanState::Scanning {
-                    bg,
-                    traversal,
-                    last_update: Instant::now(),
-                };
+                self.scan_state = ScanState::Scanning { bg, traversal };
                 self.status_message = String::from("Scanning...");
             }
             Err(e) => {
-                self.status_message = format!("Failed to start scan: {}", e);
+                self.status_message = format!("Failed to start scan: {e}");
             }
         }
     }
 
-    fn start_partial_rescan(&mut self, path: PathBuf, target_node: TreeIndex) {
+    fn start_partial_rescan(&mut self, path: &Path, target_node: TreeIndex) {
         let (main_traversal, ext_index) = match std::mem::take(&mut self.scan_state) {
-            ScanState::Complete { traversal, ext_index, .. } => (traversal, ext_index),
+            ScanState::Complete {
+                traversal,
+                ext_index,
+                ..
+            } => (traversal, ext_index),
             other => {
                 self.scan_state = other;
                 return;
@@ -130,7 +145,7 @@ impl RustDirStatApp {
         match BackgroundTraversal::start(
             partial_traversal.root_index,
             &opts,
-            vec![path.clone()],
+            vec![path.to_path_buf()],
             false,
             true,
         ) {
@@ -142,11 +157,10 @@ impl RustDirStatApp {
                     main_traversal,
                     target_node,
                     ext_index,
-                    last_update: Instant::now(),
                 };
             }
             Err(e) => {
-                self.status_message = format!("Failed to start rescan: {}", e);
+                self.status_message = format!("Failed to start rescan: {e}");
                 self.scan_state = ScanState::Complete {
                     traversal: main_traversal,
                     stats: TraversalStats::default(),
@@ -163,13 +177,8 @@ impl RustDirStatApp {
 
     fn process_full_scan_events(&mut self, ctx: &egui::Context) {
         let should_finish = match &mut self.scan_state {
-            ScanState::Scanning {
-                bg,
-                traversal,
-                last_update,
-            } => {
+            ScanState::Scanning { bg, traversal, .. } => {
                 let mut finished = false;
-                let mut needs_repaint = false;
 
                 while let Ok(event) = bg.event_rx.try_recv() {
                     if let Some(done) = bg.integrate_traversal_event(traversal, event) {
@@ -177,7 +186,6 @@ impl RustDirStatApp {
                             finished = true;
                             break;
                         }
-                        needs_repaint = true;
                     }
                 }
 
@@ -186,10 +194,6 @@ impl RustDirStatApp {
                         "Scanning... {} entries, {} errors",
                         bg.stats.entries_traversed, bg.stats.io_errors
                     );
-
-                    if needs_repaint && last_update.elapsed() >= TREEMAP_UPDATE_INTERVAL {
-                        *last_update = Instant::now();
-                    }
 
                     ctx.request_repaint_after(Duration::from_millis(50));
                 }
@@ -210,10 +214,11 @@ impl RustDirStatApp {
                     "Complete: {} entries, {} bytes, {:.2}s",
                     stats.entries_traversed,
                     stats.total_bytes.unwrap_or(0),
-                    stats.elapsed.map(|d| d.as_secs_f64()).unwrap_or(0.0)
+                    stats.elapsed.map_or(0.0, |d| d.as_secs_f64())
                 );
 
                 self.treemap_texture = None;
+                self.base_pixels = None;
                 self.expanded_nodes.insert(traversal.root_index);
 
                 self.scan_state = ScanState::Complete {
@@ -230,7 +235,6 @@ impl RustDirStatApp {
             ScanState::PartialRescan {
                 bg,
                 partial_traversal,
-                last_update,
                 ..
             } => {
                 let mut finished = false;
@@ -245,14 +249,8 @@ impl RustDirStatApp {
                 }
 
                 if !finished {
-                    self.status_message = format!(
-                        "Rescanning... {} entries",
-                        bg.stats.entries_traversed
-                    );
-
-                    if last_update.elapsed() >= TREEMAP_UPDATE_INTERVAL {
-                        *last_update = Instant::now();
-                    }
+                    self.status_message =
+                        format!("Rescanning... {} entries", bg.stats.entries_traversed);
 
                     ctx.request_repaint_after(Duration::from_millis(50));
                 }
@@ -271,21 +269,19 @@ impl RustDirStatApp {
                 ..
             } = std::mem::replace(&mut self.scan_state, ScanState::Idle)
             {
-                self.merge_partial_scan(
-                    &mut main_traversal,
-                    target_node,
-                    partial_traversal,
-                );
+                self.merge_partial_scan(&mut main_traversal, target_node, &partial_traversal);
 
-                let ext_index = build_extension_index(&main_traversal.tree, main_traversal.root_index);
+                let ext_index =
+                    build_extension_index(&main_traversal.tree, main_traversal.root_index);
 
                 self.status_message = format!(
                     "Rescan complete: {} entries, {:.2}s",
                     bg.stats.entries_traversed,
-                    bg.stats.elapsed.map(|d| d.as_secs_f64()).unwrap_or(0.0)
+                    bg.stats.elapsed.map_or(0.0, |d| d.as_secs_f64())
                 );
 
                 self.treemap_texture = None;
+                self.base_pixels = None;
 
                 self.scan_state = ScanState::Complete {
                     traversal: main_traversal,
@@ -300,32 +296,15 @@ impl RustDirStatApp {
         &mut self,
         main: &mut Traversal,
         target_node: TreeIndex,
-        partial: Traversal,
+        partial: &Traversal,
     ) {
-        let old_size = main.tree.node_weight(target_node).map(|e| e.size).unwrap_or(0);
-
-        let children: Vec<_> = main.tree
-            .neighbors_directed(target_node, Direction::Outgoing)
-            .collect();
-        for child in children {
-            fn remove_subtree(tree: &mut crate::scanner::Tree, node: TreeIndex) {
-                let children: Vec<_> = tree.neighbors_directed(node, Direction::Outgoing).collect();
-                for c in children {
-                    remove_subtree(tree, c);
-                }
-                tree.remove_node(node);
+        fn remove_subtree(tree: &mut crate::scanner::Tree, node: TreeIndex) {
+            let children: Vec<_> = tree.neighbors_directed(node, Direction::Outgoing).collect();
+            for c in children {
+                remove_subtree(tree, c);
             }
-            remove_subtree(&mut main.tree, child);
+            tree.remove_node(node);
         }
-
-        let partial_root = partial.root_index;
-        let new_size = partial.tree.node_weight(partial_root).map(|e| e.size).unwrap_or(0);
-
-        let partial_children: Vec<_> = partial.tree
-            .neighbors_directed(partial_root, Direction::Outgoing)
-            .collect();
-
-        let mut node_map = std::collections::HashMap::new();
 
         fn copy_subtree(
             src: &crate::scanner::Tree,
@@ -339,15 +318,43 @@ impl RustDirStatApp {
                 dst.add_edge(dst_parent, new_node, ());
                 node_map.insert(src_node, new_node);
 
-                let children: Vec<_> = src.neighbors_directed(src_node, Direction::Outgoing).collect();
+                let children: Vec<_> = src
+                    .neighbors_directed(src_node, Direction::Outgoing)
+                    .collect();
                 for child in children {
                     copy_subtree(src, dst, child, new_node, node_map);
                 }
             }
         }
 
+        let old_size = main.tree.node_weight(target_node).map_or(0, |e| e.size);
+
+        let children: Vec<_> = main
+            .tree
+            .neighbors_directed(target_node, Direction::Outgoing)
+            .collect();
+        for child in children {
+            remove_subtree(&mut main.tree, child);
+        }
+
+        let partial_root = partial.root_index;
+        let new_size = partial.tree.node_weight(partial_root).map_or(0, |e| e.size);
+
+        let partial_children: Vec<_> = partial
+            .tree
+            .neighbors_directed(partial_root, Direction::Outgoing)
+            .collect();
+
+        let mut node_map = std::collections::HashMap::new();
+
         for child in partial_children {
-            copy_subtree(&partial.tree, &mut main.tree, child, target_node, &mut node_map);
+            copy_subtree(
+                &partial.tree,
+                &mut main.tree,
+                child,
+                target_node,
+                &mut node_map,
+            );
         }
 
         if let Some(entry) = main.tree.node_weight_mut(target_node) {
@@ -356,7 +363,11 @@ impl RustDirStatApp {
 
         let size_diff = new_size as i128 - old_size as i128;
         let mut current = target_node;
-        while let Some(parent) = main.tree.neighbors_directed(current, Direction::Incoming).next() {
+        while let Some(parent) = main
+            .tree
+            .neighbors_directed(current, Direction::Incoming)
+            .next()
+        {
             if let Some(entry) = main.tree.node_weight_mut(parent) {
                 entry.size = ((entry.size as i128) + size_diff).max(0) as u128;
             }
@@ -377,58 +388,84 @@ impl RustDirStatApp {
                 ext_index,
                 ..
             } => (traversal, ext_index),
-            ScanState::PartialRescan { main_traversal, ext_index, .. } => (main_traversal, ext_index),
-            ScanState::Scanning { traversal, .. } => {
-                let ext_index = build_extension_index(&traversal.tree, traversal.root_index);
-                let bounds = Rect::new(0.0, 0.0, width as f64, height as f64);
-                self.tiles = squarify(&traversal.tree, traversal.root_index, bounds);
-
-                let options = CushionOptions::default();
-                let palette = &self.palette;
-
-                let pixels = render_cushions(
-                    &self.tiles,
-                    |tile_idx| tile_color(&self.tiles, tile_idx, traversal, &ext_index, palette),
-                    width,
-                    height,
-                    &options,
-                );
-
-                let image = egui::ColorImage::from_rgba_unmultiplied(
-                    [width as usize, height as usize],
-                    &pixels,
-                );
-                self.treemap_texture =
-                    Some(ctx.load_texture("treemap", image, egui::TextureOptions::default()));
-                self.last_size = (width, height);
-                return;
-            }
+            ScanState::PartialRescan {
+                main_traversal,
+                ext_index,
+                ..
+            } => (main_traversal, ext_index),
+            // While scanning (or idle) there is no treemap yet — the tree is still being
+            // built. We wait for the scan to finish and shade it once in the Complete
+            // branch below, rather than re-shading a moving target during the scan.
             _ => return,
         };
 
         let size_changed = self.last_size != (width, height);
         let selection_changed = self.selected_node != self.prev_selected_node;
-        let need_render = self.treemap_texture.is_none() || size_changed || selection_changed;
 
-        if !need_render {
+        // Defer resize re-renders. While a panel splitter or the window edge is being
+        // dragged, the available size changes every frame; regenerating the treemap
+        // (squarify + cushion shading + GPU upload) on each of those frames saturates
+        // the UI thread and makes the drag feel frozen. The cached texture is stretched
+        // to fill in the meantime, so the resize stays responsive and we only pay for a
+        // crisp re-render once the size settles.
+        if size_changed && self.treemap_texture.is_some() {
+            // Primary case: a mouse button is held (dragging the panel splitter). Wait
+            // for release before re-rendering, no matter how long the drag lasts.
+            let pointer_down = ctx.input(|i| i.pointer.any_down());
+
+            // Fallback for OS window-border resizes, which arrive as a stream of resize
+            // events with no egui pointer-down: re-render once the size holds steady for
+            // TREEMAP_UPDATE_INTERVAL.
+            if (width, height) != self.pending_size {
+                self.pending_size = (width, height);
+                self.resize_started = Instant::now();
+            }
+            let settling = self.resize_started.elapsed() < TREEMAP_UPDATE_INTERVAL;
+
+            if pointer_down || settling {
+                ctx.request_repaint_after(TREEMAP_UPDATE_INTERVAL);
+                return;
+            }
+        }
+
+        // The expensive work is squarify + per-pixel cushion shading; only the tree or
+        // the size changing requires redoing it. Selecting a tile merely overlays a
+        // highlight border, so cache the shaded pixels and re-use them when only the
+        // selection changed — otherwise every click re-shades the whole treemap and lags.
+        let needs_reshade =
+            self.base_pixels.is_none() || self.treemap_texture.is_none() || size_changed;
+
+        if !needs_reshade && !selection_changed {
             return;
         }
 
         self.prev_selected_node = self.selected_node;
 
-        let bounds = Rect::new(0.0, 0.0, width as f64, height as f64);
-        self.tiles = squarify(&traversal.tree, traversal.root_index, bounds);
+        if needs_reshade {
+            let bounds = Rect::new(0.0, 0.0, width as f64, height as f64);
+            self.tiles = squarify(&traversal.tree, traversal.root_index, bounds);
 
-        let options = CushionOptions::default();
-        let palette = &self.palette;
+            let options = CushionOptions::default();
+            let palette = &self.palette;
 
-        let mut pixels = render_cushions(
-            &self.tiles,
-            |tile_idx| tile_color(&self.tiles, tile_idx, traversal, ext_index, palette),
-            width,
-            height,
-            &options,
-        );
+            let pixels = render_cushions(
+                &self.tiles,
+                |tile_idx| tile_color(&self.tiles, tile_idx, traversal, ext_index, palette),
+                width,
+                height,
+                &options,
+            );
+            self.base_pixels = Some(pixels);
+            self.last_size = (width, height);
+        }
+
+        // Overlay the selection highlight on a copy of the cached base, leaving the base
+        // itself clean so the next selection change can reuse it.
+        let mut pixels = self
+            .base_pixels
+            .as_ref()
+            .expect("base_pixels is populated above when needs_reshade")
+            .clone();
 
         if let Some(selected) = self.selected_node {
             draw_selection_highlight(&mut pixels, width, height, &self.tiles, selected);
@@ -438,7 +475,6 @@ impl RustDirStatApp {
             egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &pixels);
         self.treemap_texture =
             Some(ctx.load_texture("treemap", image, egui::TextureOptions::default()));
-        self.last_size = (width, height);
     }
 
     fn show_tree_panel(&mut self, ui: &mut egui::Ui) {
@@ -526,7 +562,7 @@ impl RustDirStatApp {
                         self.show_confirm_dialog = true;
                     }
                     "rescan" => {
-                        self.start_partial_rescan(path, node);
+                        self.start_partial_rescan(&path, node);
                     }
                     "explorer" => {
                         #[cfg(target_os = "windows")]
@@ -557,7 +593,11 @@ impl RustDirStatApp {
             if let Some(entry) = traversal.tree.node_weight(current) {
                 path_parts.push(entry.name.clone());
             }
-            match traversal.tree.neighbors_directed(current, Direction::Incoming).next() {
+            match traversal
+                .tree
+                .neighbors_directed(current, Direction::Incoming)
+                .next()
+            {
                 Some(p) => current = p,
                 None => break,
             }
@@ -598,7 +638,10 @@ impl RustDirStatApp {
             ),
             PendingAction::Delete(p, n) => (
                 "Delete Permanently",
-                format!("Permanently delete? This cannot be undone!\n\n{}", p.display()),
+                format!(
+                    "Permanently delete? This cannot be undone!\n\n{}",
+                    p.display()
+                ),
                 p.clone(),
                 *n,
             ),
@@ -662,11 +705,15 @@ impl RustDirStatApp {
             });
     }
 
-    fn execute_pending_action(&mut self, path: &PathBuf, action: &PendingAction, node: TreeIndex) {
+    fn execute_pending_action(&mut self, path: &Path, action: &PendingAction, node: TreeIndex) {
         let result = match action {
-            PendingAction::Trash(..) => trash_path(path).map(|_| "Moved to trash"),
+            PendingAction::Trash(..) => trash_path(path).map(|()| "Moved to trash"),
             PendingAction::Delete(..) => delete_recursive(path).map(|n| {
-                if n == 1 { "Deleted 1 item" } else { "Deleted items" }
+                if n == 1 {
+                    "Deleted 1 item"
+                } else {
+                    "Deleted items"
+                }
             }),
         };
 
@@ -676,26 +723,12 @@ impl RustDirStatApp {
                 self.remove_node_from_tree(node);
             }
             Err(e) => {
-                self.status_message = format!("Error: {}", e);
+                self.status_message = format!("Error: {e}");
             }
         }
     }
 
     fn remove_node_from_tree(&mut self, node: TreeIndex) {
-        let (traversal, old_ext_index) = match &mut self.scan_state {
-            ScanState::Complete { traversal, ext_index, .. } => (traversal, ext_index),
-            _ => return,
-        };
-
-        let node_size = traversal.tree.node_weight(node).map(|e| e.size).unwrap_or(0);
-
-        let mut ancestors = Vec::new();
-        let mut current = node;
-        while let Some(parent) = traversal.tree.neighbors_directed(current, Direction::Incoming).next() {
-            ancestors.push(parent);
-            current = parent;
-        }
-
         fn remove_subtree(tree: &mut crate::scanner::Tree, node: TreeIndex) {
             let children: Vec<_> = tree.neighbors_directed(node, Direction::Outgoing).collect();
             for child in children {
@@ -703,6 +736,29 @@ impl RustDirStatApp {
             }
             tree.remove_node(node);
         }
+
+        let ScanState::Complete {
+            traversal,
+            ext_index: old_ext_index,
+            ..
+        } = &mut self.scan_state
+        else {
+            return;
+        };
+
+        let node_size = traversal.tree.node_weight(node).map_or(0, |e| e.size);
+
+        let mut ancestors = Vec::new();
+        let mut current = node;
+        while let Some(parent) = traversal
+            .tree
+            .neighbors_directed(current, Direction::Incoming)
+            .next()
+        {
+            ancestors.push(parent);
+            current = parent;
+        }
+
         remove_subtree(&mut traversal.tree, node);
 
         for ancestor in &ancestors {
@@ -721,28 +777,32 @@ impl RustDirStatApp {
         }
         self.expanded_nodes.remove(&node);
         self.treemap_texture = None;
+        self.base_pixels = None;
     }
 
     fn show_legend_panel(&mut self, ui: &mut egui::Ui) {
-        let ext_index = match &self.scan_state {
-            ScanState::Complete { ext_index, .. } => ext_index,
-            ScanState::PartialRescan { ext_index, .. } => ext_index,
-            _ => return,
+        let (ScanState::Complete { ext_index, .. } | ScanState::PartialRescan { ext_index, .. }) =
+            &self.scan_state
+        else {
+            return;
         };
 
         ui.heading("Extensions");
         ui.separator();
 
         egui::ScrollArea::vertical().show(ui, |ui| {
-            for (i, ext) in ext_index.ordered.iter().take(self.palette.len()).enumerate() {
+            for (i, ext) in ext_index
+                .ordered
+                .iter()
+                .take(self.palette.len())
+                .enumerate()
+            {
                 let color = self.palette[i];
                 let stat = ext_index.by_ext.get(ext);
 
                 ui.horizontal(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(
-                        egui::vec2(16.0, 16.0),
-                        egui::Sense::hover(),
-                    );
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
                     ui.painter().rect_filled(
                         rect,
                         0.0,
@@ -750,10 +810,18 @@ impl RustDirStatApp {
                     );
 
                     let ext_str = ext.to_string_lossy();
-                    let ext_display = if ext_str.is_empty() { "(none)" } else { &ext_str };
+                    let ext_display = if ext_str.is_empty() {
+                        "(none)"
+                    } else {
+                        &ext_str
+                    };
 
                     if let Some(stat) = stat {
-                        ui.label(format!("{}: {}", ext_display, format_size(stat.total_bytes)));
+                        ui.label(format!(
+                            "{}: {}",
+                            ext_display,
+                            format_size(stat.total_bytes)
+                        ));
                     } else {
                         ui.label(ext_display.to_string());
                     }
@@ -773,9 +841,8 @@ impl RustDirStatApp {
     }
 
     fn expand_to_node(&mut self, node: TreeIndex) {
-        let traversal = match &self.scan_state {
-            ScanState::Complete { traversal, .. } => traversal,
-            _ => return,
+        let ScanState::Complete { traversal, .. } = &self.scan_state else {
+            return;
         };
 
         let mut current = node;
@@ -809,7 +876,11 @@ impl RustDirStatApp {
             if let Some(entry) = traversal.tree.node_weight(current) {
                 path_parts.push(entry.name.clone());
             }
-            match traversal.tree.neighbors_directed(current, Direction::Incoming).next() {
+            match traversal
+                .tree
+                .neighbors_directed(current, Direction::Incoming)
+                .next()
+            {
                 Some(p) => current = p,
                 None => break,
             }
@@ -858,9 +929,8 @@ fn collect_tree_node(
     expanded: &HashSet<TreeIndex>,
     items: &mut Vec<TreeItem>,
 ) {
-    let entry = match traversal.tree.node_weight(node) {
-        Some(e) => e,
-        None => return,
+    let Some(entry) = traversal.tree.node_weight(node) else {
+        return;
     };
 
     let is_dir = entry.is_dir || entry.entry_count.is_some();
@@ -872,11 +942,10 @@ fn collect_tree_node(
         .collect();
     let has_children = !children.is_empty();
 
-    let name = entry
-        .name
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| entry.name.to_string_lossy().to_string());
+    let name = entry.name.file_name().map_or_else(
+        || entry.name.to_string_lossy().to_string(),
+        |n| n.to_string_lossy().to_string(),
+    );
 
     let label = format!("{} ({})", name, format_size(entry.size));
 
@@ -894,7 +963,7 @@ fn collect_tree_node(
             .into_iter()
             .filter_map(|idx| traversal.tree.node_weight(idx).map(|e| (idx, e.size)))
             .collect();
-        sorted_children.sort_by(|a, b| b.1.cmp(&a.1));
+        sorted_children.sort_by_key(|&(_, size)| std::cmp::Reverse(size));
 
         for (child_idx, _) in sorted_children {
             collect_tree_node(traversal, child_idx, depth + 1, expanded, items);
@@ -909,10 +978,8 @@ fn draw_selection_highlight(
     tiles: &[Tile],
     selected: TreeIndex,
 ) {
-    let tile = tiles.iter().find(|t| t.node == selected);
-    let tile = match tile {
-        Some(t) => t,
-        None => return,
+    let Some(tile) = tiles.iter().find(|t| t.node == selected) else {
+        return;
     };
 
     let x1 = (tile.rect.x as u32).min(width.saturating_sub(1));
@@ -998,7 +1065,7 @@ fn format_size(bytes: u128) -> String {
     } else if bytes >= KB {
         format!("{:.2} KB", bytes as f64 / KB as f64)
     } else {
-        format!("{} B", bytes)
+        format!("{bytes} B")
     }
 }
 
@@ -1016,11 +1083,11 @@ impl eframe::App for RustDirStatApp {
                     }
                 }
 
-                if matches!(self.scan_state, ScanState::Complete { .. }) {
-                    if ui.button("Rescan").clicked() {
-                        if let Some(path) = self.current_path.clone() {
-                            self.start_scan(path);
-                        }
+                if matches!(self.scan_state, ScanState::Complete { .. })
+                    && ui.button("Rescan").clicked()
+                {
+                    if let Some(path) = self.current_path.clone() {
+                        self.start_scan(path);
                     }
                 }
 
@@ -1096,6 +1163,13 @@ impl eframe::App for RustDirStatApp {
                     } else {
                         self.hovered_node = None;
                     }
+                } else if matches!(self.scan_state, ScanState::Scanning { .. }) {
+                    ui.centered_and_justified(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Scanning...");
+                        });
+                    });
                 }
             }
         });

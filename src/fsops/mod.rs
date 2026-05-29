@@ -9,11 +9,20 @@ pub enum FsOpError {
     Trash(#[from] trash::Error),
 }
 
+/// Moves `path` to the OS trash/recycle bin.
+///
+/// # Errors
+/// Returns [`FsOpError::Trash`] if the platform trash operation fails.
 pub fn trash_path(path: &Path) -> Result<(), FsOpError> {
     trash::delete(path)?;
     Ok(())
 }
 
+/// Permanently deletes `path`, recursing into directories, and returns the number of
+/// files removed.
+///
+/// # Errors
+/// Returns [`FsOpError::Io`] if reading a directory or removing a file/directory fails.
 pub fn delete_recursive(path: &Path) -> Result<usize, FsOpError> {
     let mut count = 0;
     if path.is_dir() {

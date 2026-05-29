@@ -27,6 +27,7 @@ pub enum ByteFormat {
 }
 
 impl ByteFormat {
+    #[must_use]
     pub fn display(self, bytes: u128) -> impl fmt::Display {
         ByteFormatDisplay {
             format: self,
@@ -42,7 +43,7 @@ struct ByteFormatDisplay {
 
 impl fmt::Display for ByteFormatDisplay {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> Result<(), fmt::Error> {
-        use ByteFormat::*;
+        use ByteFormat::{Binary, Bytes, GiB, Metric, MiB, GB, MB};
         let bytes = self.bytes as f64;
 
         match self.format {
@@ -60,7 +61,13 @@ impl fmt::Display for ByteFormatDisplay {
 fn format_auto(f: &mut fmt::Formatter<'_>, bytes: f64, binary: bool) -> fmt::Result {
     let (divisors, units): (&[f64], &[&str]) = if binary {
         (
-            &[BYTES_PER_TIB, BYTES_PER_GIB, BYTES_PER_MIB, BYTES_PER_KIB, 1.0],
+            &[
+                BYTES_PER_TIB,
+                BYTES_PER_GIB,
+                BYTES_PER_MIB,
+                BYTES_PER_KIB,
+                1.0,
+            ],
             &["TiB", "GiB", "MiB", "KiB", "B"],
         )
     } else {
@@ -75,7 +82,7 @@ fn format_auto(f: &mut fmt::Formatter<'_>, bytes: f64, binary: bool) -> fmt::Res
             return write!(f, "{:.2} {}", bytes / divisor, unit);
         }
     }
-    write!(f, "{:.0} B", bytes)
+    write!(f, "{bytes:.0} B")
 }
 
 #[derive(Debug, Clone)]
@@ -92,7 +99,7 @@ pub struct Throttle {
 impl Throttle {
     pub fn new(duration: Duration, initial_sleep: Option<Duration>) -> Self {
         let instance = Self {
-            trigger: Default::default(),
+            trigger: Arc::default(),
         };
 
         let trigger = Arc::downgrade(&instance.trigger);
@@ -140,6 +147,12 @@ impl Default for WalkOptions {
 type WalkDir = jwalk::WalkDirGeneric<((), Option<Result<std::fs::Metadata, jwalk::Error>>)>;
 
 impl WalkOptions {
+    /// Builds the parallel `jwalk` iterator rooted at `root`.
+    ///
+    /// # Panics
+    /// Panics if the rayon thread pool cannot be built (only reachable when a fixed
+    /// thread count is configured via `threads`).
+    #[must_use]
     pub fn iter_from_path(&self, root: &Path, root_device_id: u64, skip_root: bool) -> WalkDir {
         let ignore_dirs = self.ignore_dirs.clone();
         let cwd = std::env::current_dir().unwrap_or_else(|_| root.to_owned());
@@ -147,33 +160,28 @@ impl WalkOptions {
 
         WalkDir::new(root)
             .follow_links(false)
-            .min_depth(if skip_root { 1 } else { 0 })
+            .min_depth(usize::from(skip_root))
             .sort(match self.sorting {
                 TraversalSorting::None => false,
                 TraversalSorting::AlphabeticalByFileName => true,
             })
             .skip_hidden(false)
-            .process_read_dir(move |_, _, _, dir_entry_results| {
-                dir_entry_results.iter_mut().for_each(|dir_entry_result| {
-                    if let Ok(dir_entry) = dir_entry_result {
-                        let metadata = dir_entry.metadata();
+            .process_read_dir(move |_, _, (), dir_entry_results| {
+                for dir_entry in dir_entry_results.iter_mut().flatten() {
+                    let metadata = dir_entry.metadata();
 
-                        if dir_entry.file_type.is_dir() {
-                            let ok_for_fs = cross_filesystems
-                                || metadata
-                                    .as_ref()
-                                    .map(|m| crossdev::is_same_device(root_device_id, m))
-                                    .unwrap_or(true);
-                            if !ok_for_fs
-                                || ignore_directory(&dir_entry.path(), &ignore_dirs, &cwd)
-                            {
-                                dir_entry.read_children_path = None;
-                            }
+                    if dir_entry.file_type.is_dir() {
+                        let ok_for_fs = cross_filesystems
+                            || metadata
+                                .as_ref()
+                                .map_or(true, |m| crossdev::is_same_device(root_device_id, m));
+                        if !ok_for_fs || ignore_directory(&dir_entry.path(), &ignore_dirs, &cwd) {
+                            dir_entry.read_children_path = None;
                         }
-
-                        dir_entry.client_state = Some(metadata);
                     }
-                });
+
+                    dir_entry.client_state = Some(metadata);
+                }
             })
             .parallelism(match self.threads {
                 0 => jwalk::Parallelism::RayonDefaultPool {
@@ -200,6 +208,7 @@ pub struct WalkResult {
 }
 
 impl WalkResult {
+    #[must_use]
     pub fn to_exit_code(&self) -> i32 {
         i32::from(self.num_errors > 0)
     }

@@ -109,7 +109,12 @@ where
     pixels
 }
 
-fn compute_surface_for_tile(tiles: &[Tile], tile_idx: usize, options: &CushionOptions, surface: &mut Surface) {
+fn compute_surface_for_tile(
+    tiles: &[Tile],
+    tile_idx: usize,
+    options: &CushionOptions,
+    surface: &mut Surface,
+) {
     let tile = &tiles[tile_idx];
     let mut h = options.height;
 
@@ -130,6 +135,10 @@ fn contains(outer: &Rect, inner: &Rect) -> bool {
         && inner.y + inner.height <= outer.y + outer.height + 0.01
 }
 
+// Per-tile pixel shader: the light vector (lx, ly, lz) and shading options are passed
+// individually for the hot inner loop, and the short math-y names mirror the lambertian
+// formula, so the arg-count and similar-name lints aren't worth restructuring here.
+#[allow(clippy::too_many_arguments, clippy::similar_names)]
 fn draw_cushion_tile(
     pixels: &mut [u8],
     img_width: u32,

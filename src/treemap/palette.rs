@@ -23,6 +23,7 @@ pub const DEFAULT_CUSHION_COLORS: [[u8; 3]; 18] = [
 
 pub const FALLBACK_COLOR: [u8; 3] = [128, 128, 128];
 
+#[must_use]
 pub fn make_bright_color(color: [u8; 3], brightness: f64) -> [u8; 3] {
     let r = color[0] as f64 / 255.0;
     let g = color[1] as f64 / 255.0;
@@ -70,6 +71,7 @@ fn distribute_first(first: &mut i32, second: &mut i32, third: &mut i32) {
     }
 }
 
+#[must_use]
 pub fn get_palette() -> Vec<[u8; 3]> {
     DEFAULT_CUSHION_COLORS
         .iter()

@@ -6,11 +6,15 @@ use rustdirstat::{
     build_extension_index, get_palette, render_cushions, squarify, BackgroundTraversal,
     CushionOptions, Rect, RustDirStatApp, Traversal, WalkOptions, FALLBACK_COLOR,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 #[derive(Parser)]
-#[command(name = "rustdirstat", version, about = "WinDirStat-style disk analyzer")]
+#[command(
+    name = "rustdirstat",
+    version,
+    about = "WinDirStat-style disk analyzer"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -55,7 +59,12 @@ fn main() -> Result<()> {
     match cli.command.unwrap_or(Commands::Gui) {
         Commands::Gui => run_gui(),
         Commands::Scan { path, top } => run_scan(&path, top),
-        Commands::Render { path, output, width, height } => run_render(&path, &output, width, height),
+        Commands::Render {
+            path,
+            output,
+            width,
+            height,
+        } => run_render(&path, &output, width, height),
     }
 }
 
@@ -80,7 +89,7 @@ fn run_gui() -> Result<()> {
         options,
         Box::new(|cc| Ok(Box::new(RustDirStatApp::new(cc)))),
     )
-    .map_err(|e| anyhow::anyhow!("GUI error: {}", e))
+    .map_err(|e| anyhow::anyhow!("GUI error: {e}"))
 }
 
 fn load_icon() -> Option<eframe::egui::IconData> {
@@ -110,7 +119,7 @@ fn run_scan(path: &PathBuf, top_n: usize) -> Result<()> {
 
     let ext_index = build_extension_index(&traversal.tree, traversal.root_index);
 
-    println!("\nTop {} extensions by size:", top_n);
+    println!("\nTop {top_n} extensions by size:");
     for ext in ext_index.ordered.iter().take(top_n) {
         if let Some(stat) = ext_index.by_ext.get(ext) {
             let ext_str = ext.to_string_lossy();
@@ -138,7 +147,7 @@ fn run_render(path: &PathBuf, output: &PathBuf, width: u32, height: u32) -> Resu
     println!(
         "Scan complete: {} entries, {:.2}s",
         stats.entries_traversed,
-        stats.elapsed.map(|d| d.as_secs_f64()).unwrap_or(0.0)
+        stats.elapsed.map_or(0.0, |d| d.as_secs_f64())
     );
 
     let ext_index = build_extension_index(&traversal.tree, traversal.root_index);
@@ -186,28 +195,23 @@ fn run_render(path: &PathBuf, output: &PathBuf, width: u32, height: u32) -> Resu
     Ok(())
 }
 
-fn scan_directory(path: &PathBuf) -> Result<(Traversal, rustdirstat::TraversalStats)> {
+fn scan_directory(path: &Path) -> Result<(Traversal, rustdirstat::TraversalStats)> {
     let opts = WalkOptions::default();
     let mut traversal = Traversal::new();
 
     let mut bg = BackgroundTraversal::start(
         traversal.root_index,
         &opts,
-        vec![path.clone()],
+        vec![path.to_path_buf()],
         false,
         true,
     )?;
 
-    loop {
-        match bg.event_rx.recv() {
-            Ok(event) => {
-                if let Some(finished) = bg.integrate_traversal_event(&mut traversal, event) {
-                    if finished {
-                        break;
-                    }
-                }
+    while let Ok(event) = bg.event_rx.recv() {
+        if let Some(finished) = bg.integrate_traversal_event(&mut traversal, event) {
+            if finished {
+                break;
             }
-            Err(_) => break,
         }
     }
 

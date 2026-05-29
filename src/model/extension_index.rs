@@ -16,6 +16,7 @@ pub struct ExtensionIndex {
     pub ordered: Vec<OsString>,
 }
 
+#[must_use]
 pub fn build_extension_index(tree: &Tree, root: TreeIndex) -> ExtensionIndex {
     let mut by_ext: HashMap<OsString, ExtensionStat> = HashMap::new();
 
@@ -23,19 +24,15 @@ pub fn build_extension_index(tree: &Tree, root: TreeIndex) -> ExtensionIndex {
 
     let mut ordered: Vec<_> = by_ext.keys().cloned().collect();
     ordered.sort_by(|a, b| {
-        let size_a = by_ext.get(a).map(|s| s.total_bytes).unwrap_or(0);
-        let size_b = by_ext.get(b).map(|s| s.total_bytes).unwrap_or(0);
+        let size_a = by_ext.get(a).map_or(0, |s| s.total_bytes);
+        let size_b = by_ext.get(b).map_or(0, |s| s.total_bytes);
         size_b.cmp(&size_a)
     });
 
     ExtensionIndex { by_ext, ordered }
 }
 
-fn collect_extensions(
-    tree: &Tree,
-    node: TreeIndex,
-    stats: &mut HashMap<OsString, ExtensionStat>,
-) {
+fn collect_extensions(tree: &Tree, node: TreeIndex, stats: &mut HashMap<OsString, ExtensionStat>) {
     let Some(entry) = tree.node_weight(node) else {
         return;
     };
@@ -57,6 +54,6 @@ fn collect_extensions(
 
 fn get_extension(path: &Path) -> OsString {
     path.extension()
-        .map(|e| e.to_ascii_lowercase().into())
+        .map(std::ffi::OsStr::to_ascii_lowercase)
         .unwrap_or_default()
 }

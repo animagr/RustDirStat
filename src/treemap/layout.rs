@@ -10,10 +10,17 @@ pub struct Rect {
 }
 
 impl Rect {
+    #[must_use]
     pub fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
-        Self { x, y, width, height }
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
     }
 
+    #[must_use]
     pub fn area(&self) -> f64 {
         self.width * self.height
     }
@@ -28,6 +35,7 @@ pub struct Tile {
 
 const MIN_TILE_AREA_PX: f64 = 4.0;
 
+#[must_use]
 pub fn squarify(tree: &Tree, root: TreeIndex, bounds: Rect) -> Vec<Tile> {
     let mut tiles = Vec::new();
     squarify_node(tree, root, bounds, 0, &mut tiles);
@@ -35,9 +43,8 @@ pub fn squarify(tree: &Tree, root: TreeIndex, bounds: Rect) -> Vec<Tile> {
 }
 
 fn squarify_node(tree: &Tree, node: TreeIndex, rect: Rect, depth: usize, tiles: &mut Vec<Tile>) {
-    let entry = match tree.node_weight(node) {
-        Some(e) => e,
-        None => return,
+    let Some(entry) = tree.node_weight(node) else {
+        return;
     };
 
     tiles.push(Tile { node, rect, depth });
@@ -94,14 +101,20 @@ fn layout_children(
 
     while head < children.len() && remaining.width > 0.0 && remaining.height > 0.0 {
         let horizontal = remaining.width >= remaining.height;
-        let side = if horizontal { remaining.height } else { remaining.width };
+        let side = if horizontal {
+            remaining.height
+        } else {
+            remaining.width
+        };
 
         let (row_end, row_size) = find_best_row(children, head, side * side, scale);
 
         let row_width = if row_size < total_size {
             row_size * scale / side
+        } else if horizontal {
+            remaining.width
         } else {
-            if horizontal { remaining.width } else { remaining.height }
+            remaining.height
         };
 
         let row_rect = if horizontal {
@@ -110,7 +123,14 @@ fn layout_children(
             Rect::new(remaining.x, remaining.y, remaining.width, row_width)
         };
 
-        layout_row(&children[head..row_end], row_rect, horizontal, tree, depth, tiles);
+        layout_row(
+            &children[head..row_end],
+            row_rect,
+            horizontal,
+            tree,
+            depth,
+            tiles,
+        );
 
         if horizontal {
             remaining.x += row_width;
@@ -181,7 +201,11 @@ fn layout_row(
         let is_last = i == row.len() - 1;
 
         let actual_extent = if is_last {
-            (if horizontal { rect.y + rect.height } else { rect.x + rect.width }) - pos
+            (if horizontal {
+                rect.y + rect.height
+            } else {
+                rect.x + rect.width
+            }) - pos
         } else {
             extent
         };
@@ -197,6 +221,7 @@ fn layout_row(
     }
 }
 
+#[must_use]
 pub fn hit_test(tiles: &[Tile], x: f64, y: f64) -> Option<TreeIndex> {
     tiles
         .iter()
