@@ -1,5 +1,6 @@
 use crate::scanner::{Tree, TreeIndex};
 use petgraph::Direction;
+use std::ops::Range;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Rect {
@@ -24,67 +25,135 @@ impl Rect {
     pub fn area(&self) -> f64 {
         self.width * self.height
     }
+
+    /// True if the point lies inside, counting the left and top edges but not the others.
+    #[must_use]
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
+    }
 }
 
-#[derive(Debug, Clone)]
+/// One rectangle of a treemap: the area given to a file or directory.
+///
+/// Tiles come in a list where a tile's parent always comes before it and the tiles of
+/// one directory's children sit next to each other.
+#[derive(Debug, Clone, Copy)]
 pub struct Tile {
     pub node: TreeIndex,
     pub rect: Rect,
     pub depth: usize,
+    /// Position of the enclosing directory's tile in the list; `None` for the first tile.
+    pub parent: Option<u32>,
+    /// Position of the first child tile. Only meaningful when `child_count` is not zero.
+    pub first_child: u32,
+    /// How many tiles this one was divided into. Zero for a tile that is drawn itself.
+    pub child_count: u32,
 }
 
+impl Tile {
+    /// True for a tile that is drawn itself and not divided any further.
+    #[must_use]
+    pub fn is_leaf(&self) -> bool {
+        self.child_count == 0
+    }
+
+    /// Positions of this tile's child tiles in the list.
+    #[must_use]
+    pub fn children(&self) -> Range<usize> {
+        let first = self.first_child as usize;
+        first..first + self.child_count as usize
+    }
+}
+
+/// Directories whose tile is smaller than this many square pixels are drawn as one tile
+/// and not divided further.
 const MIN_TILE_AREA_PX: f64 = 4.0;
 
+/// Lays out the subtree of `root` inside `bounds` as a squarified treemap.
+///
+/// The first tile is `root` itself. See [`Tile`] for how the list is ordered.
 #[must_use]
 pub fn squarify(tree: &Tree, root: TreeIndex, bounds: Rect) -> Vec<Tile> {
     let mut tiles = Vec::new();
-    squarify_node(tree, root, bounds, 0, &mut tiles);
+    if tree.node_weight(root).is_none() {
+        return tiles;
+    }
+    tiles.push(Tile {
+        node: root,
+        rect: bounds,
+        depth: 0,
+        parent: None,
+        first_child: 0,
+        child_count: 0,
+    });
+
+    // Tiles are divided in the order they were added, so the list grows level by level
+    // and no recursion is needed however deep the folders nest.
+    let mut children = Vec::new();
+    let mut next = 0;
+    while next < tiles.len() {
+        subdivide(tree, next, &mut children, &mut tiles);
+        next += 1;
+    }
     tiles
 }
 
-fn squarify_node(tree: &Tree, node: TreeIndex, rect: Rect, depth: usize, tiles: &mut Vec<Tile>) {
-    let Some(entry) = tree.node_weight(node) else {
-        return;
-    };
-
-    tiles.push(Tile { node, rect, depth });
-
+/// Appends the child tiles of the tile at `index`, if it is a directory large enough to
+/// be divided. `children` is scratch space reused between calls.
+fn subdivide(
+    tree: &Tree,
+    index: usize,
+    children: &mut Vec<(TreeIndex, f64)>,
+    tiles: &mut Vec<Tile>,
+) {
+    let Tile {
+        node, rect, depth, ..
+    } = tiles[index];
     if rect.area() < MIN_TILE_AREA_PX {
         return;
     }
-
-    let is_leaf = entry.entry_count.is_none() && !entry.is_dir;
-    if is_leaf {
+    let Some(entry) = tree.node_weight(node) else {
+        return;
+    };
+    if !entry.is_directory() {
         return;
     }
 
-    let mut children: Vec<_> = tree
-        .neighbors_directed(node, Direction::Outgoing)
-        .filter_map(|idx| {
-            let child = tree.node_weight(idx)?;
-            if child.size > 0 {
-                Some((idx, child.size as f64))
-            } else {
-                None
-            }
-        })
-        .collect();
-
+    children.clear();
+    children.extend(
+        tree.neighbors_directed(node, Direction::Outgoing)
+            .filter_map(|child| {
+                let size = tree.node_weight(child)?.size;
+                (size > 0).then_some((child, size as f64))
+            }),
+    );
     if children.is_empty() {
         return;
     }
+    children.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-    children.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-
-    layout_children(&children, rect, tree, depth + 1, tiles);
+    // The list cannot outgrow `u32`: there is at most one tile per tree node, and the
+    // tree itself is indexed with `u32`.
+    let first_child = tiles.len();
+    let parent = Some(index as u32);
+    layout_children(children, rect, &mut |node, rect| {
+        tiles.push(Tile {
+            node,
+            rect,
+            depth: depth + 1,
+            parent,
+            first_child: 0,
+            child_count: 0,
+        });
+    });
+    tiles[index].first_child = first_child as u32;
+    tiles[index].child_count = (tiles.len() - first_child) as u32;
 }
 
 fn layout_children(
     children: &[(TreeIndex, f64)],
     rect: Rect,
-    tree: &Tree,
-    depth: usize,
-    tiles: &mut Vec<Tile>,
+    place: &mut impl FnMut(TreeIndex, Rect),
 ) {
     if children.is_empty() || rect.width <= 0.0 || rect.height <= 0.0 {
         return;
@@ -123,14 +192,7 @@ fn layout_children(
             Rect::new(remaining.x, remaining.y, remaining.width, row_width)
         };
 
-        layout_row(
-            &children[head..row_end],
-            row_rect,
-            horizontal,
-            tree,
-            depth,
-            tiles,
-        );
+        layout_row(&children[head..row_end], row_rect, horizontal, place);
 
         if horizontal {
             remaining.x += row_width;
@@ -183,9 +245,7 @@ fn layout_row(
     row: &[(TreeIndex, f64)],
     rect: Rect,
     horizontal: bool,
-    tree: &Tree,
-    depth: usize,
-    tiles: &mut Vec<Tile>,
+    place: &mut impl FnMut(TreeIndex, Rect),
 ) {
     let total: f64 = row.iter().map(|(_, s)| s).sum();
     if total <= 0.0 {
@@ -216,21 +276,52 @@ fn layout_row(
             Rect::new(pos, rect.y, actual_extent, rect.height)
         };
 
-        squarify_node(tree, *node, child_rect, depth, tiles);
+        place(*node, child_rect);
         pos += extent;
     }
 }
 
+/// Position in `tiles` of the innermost tile under the point, if the point is inside
+/// the treemap at all.
+#[must_use]
+pub fn hit_test_index(tiles: &[Tile], x: f64, y: f64) -> Option<usize> {
+    if !tiles.first()?.rect.contains(x, y) {
+        return None;
+    }
+    let mut current = 0;
+    loop {
+        let inner = tiles[current]
+            .children()
+            .find(|&child| tiles[child].rect.contains(x, y));
+        match inner {
+            Some(child) => current = child,
+            None => return Some(current),
+        }
+    }
+}
+
+/// The node of the innermost tile under the point.
 #[must_use]
 pub fn hit_test(tiles: &[Tile], x: f64, y: f64) -> Option<TreeIndex> {
-    tiles
-        .iter()
-        .rev()
-        .find(|t| {
-            x >= t.rect.x
-                && x < t.rect.x + t.rect.width
-                && y >= t.rect.y
-                && y < t.rect.y + t.rect.height
-        })
-        .map(|t| t.node)
+    hit_test_index(tiles, x, y).map(|index| tiles[index].node)
+}
+
+/// Position in `tiles` of the tile showing the last node of `ancestry`, a chain of nodes
+/// from the top of the tree downwards. A node too small to have a tile of its own is
+/// shown by the tile of its closest ancestor that has one.
+#[must_use]
+pub fn find_tile(tiles: &[Tile], ancestry: &[TreeIndex]) -> Option<usize> {
+    let top = tiles.first()?.node;
+    let start = ancestry.iter().position(|&node| node == top)?;
+    let mut current = 0;
+    for &wanted in &ancestry[start + 1..] {
+        let child = tiles[current]
+            .children()
+            .find(|&child| tiles[child].node == wanted);
+        match child {
+            Some(child) => current = child,
+            None => break,
+        }
+    }
+    Some(current)
 }

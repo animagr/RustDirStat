@@ -22,15 +22,16 @@
 
 **RustDirStat** is a graphical disk usage analyzer for Windows, inspired by [WinDirStat](https://windirstat.net/). It provides a cushion-shaded treemap visualization that makes it easy to see which files and folders are consuming your disk space.
 
-Built in Rust using [egui](https://github.com/emilk/egui) for the GUI and [jwalk](https://github.com/Byron/jwalk) for fast parallel directory scanning (via [dua-cli](https://github.com/Byron/dua-cli)).
+Built in Rust using [egui](https://github.com/emilk/egui) for the GUI and [rayon](https://github.com/rayon-rs/rayon) for fast parallel directory scanning.
 
 ## Features
 
 - **Cushion Treemap Visualization** - Beautiful 3D-shaded treemap like classic WinDirStat
-- **Fast Parallel Scanning** - Multi-threaded directory traversal using jwalk
-- **File Tree Panel** - Expandable directory tree sorted by size
+- **Fast Parallel Scanning** - Each folder is read once, on several threads, with no extra system calls per file
+- **Responsive While Working** - Scanning and treemap drawing run on background threads, so the window never freezes
+- **File Tree Panel** - Expandable directory tree sorted by size; stays smooth with hundreds of thousands of rows
 - **Extension Legend** - Color-coded file type statistics
-- **Interactive Selection** - Click treemap tiles or tree items to select; selection syncs between views
+- **Interactive Selection** - Click treemap tiles or tree items to select; clicking a tile opens and scrolls the tree to it
 - **Hover Path Display** - See full path of hovered items in status bar
 - **Delete/Trash Files** - Right-click context menu to move files to trash or delete permanently
 - **Rescan Folders** - Right-click to rescan individual subfolders without full rescan
@@ -76,6 +77,12 @@ rustdirstat
 
 Or double-click `rustdirstat.exe` in Windows Explorer.
 
+To open the window and scan a folder right away, pass it on the command line:
+
+```bash
+rustdirstat gui C:\Users\YourName\Downloads
+```
+
 1. Click **Open Folder** to select a directory to scan
 2. Wait for the scan to complete
 3. Explore the treemap and file tree
@@ -97,6 +104,13 @@ rustdirstat render C:\Users\YourName\Downloads -o treemap.png
 rustdirstat render C:\Users\YourName\Downloads -o treemap.png --width 1920 --height 1080
 ```
 
+## How Sizes Are Counted
+
+- **Logical size.** Sizes are each file's logical size (what Explorer calls *Size*, not *Size on disk*). Compressed, sparse and cloud-only files count at their full size.
+- **Symbolic links, junctions and mount points** are listed with a size of zero and are never followed, so nothing is counted twice.
+- **Hard links** are counted once per link.
+- **Folders that cannot be read** (for example without permission) are counted as errors in the status bar and shown empty.
+
 ## Keyboard Shortcuts
 
 | Key | Action |
@@ -104,12 +118,6 @@ rustdirstat render C:\Users\YourName\Downloads -o treemap.png --width 1920 --hei
 | Click treemap tile | Select file/folder |
 | Click tree item | Select and highlight in treemap |
 | Right-click | Context menu (delete, rescan) |
-
-## Acknowledgments
-
-- **[dua-cli](https://github.com/Byron/dua-cli)** by Byron - Fast parallel directory traversal
-- **[WinDirStat](https://windirstat.net/)** - Original inspiration for the cushion treemap visualization
-- **[egui](https://github.com/emilk/egui)** - Immediate mode GUI library
 
 ## License
 

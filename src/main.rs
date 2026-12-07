@@ -3,8 +3,8 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use rustdirstat::{
-    build_extension_index, get_palette, render_cushions, squarify, BackgroundTraversal,
-    CushionOptions, Rect, RustDirStatApp, Traversal, WalkOptions, FALLBACK_COLOR,
+    build_extension_index, get_palette, render_cushions, scan, squarify, CushionOptions, Rect,
+    RustDirStatApp, ScanProgress, Traversal, WalkOptions, FALLBACK_COLOR,
 };
 use std::path::{Path, PathBuf};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
@@ -23,7 +23,10 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Launch the GUI (default)
-    Gui,
+    Gui {
+        /// Folder to scan right away
+        path: Option<PathBuf>,
+    },
     /// Scan a directory and print statistics
     Scan {
         /// Path to scan
@@ -56,8 +59,8 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
-    match cli.command.unwrap_or(Commands::Gui) {
-        Commands::Gui => run_gui(),
+    match cli.command.unwrap_or(Commands::Gui { path: None }) {
+        Commands::Gui { path } => run_gui(path),
         Commands::Scan { path, top } => run_scan(&path, top),
         Commands::Render {
             path,
@@ -68,7 +71,7 @@ fn main() -> Result<()> {
     }
 }
 
-fn run_gui() -> Result<()> {
+fn run_gui(initial_path: Option<PathBuf>) -> Result<()> {
     let icon = load_icon();
 
     let mut viewport = eframe::egui::ViewportBuilder::default()
@@ -87,7 +90,7 @@ fn run_gui() -> Result<()> {
     eframe::run_native(
         "RustDirStat",
         options,
-        Box::new(|cc| Ok(Box::new(RustDirStatApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(RustDirStatApp::new(cc, initial_path)))),
     )
     .map_err(|e| anyhow::anyhow!("GUI error: {e}"))
 }
@@ -164,22 +167,11 @@ fn run_render(path: &PathBuf, output: &PathBuf, width: u32, height: u32) -> Resu
     let pixels = render_cushions(
         &tiles,
         |tile_idx| {
-            let node = tiles[tile_idx].node;
-            if let Some(entry) = traversal.tree.node_weight(node) {
-                if let Some(ext) = entry.name.extension() {
-                    let ext_lower = ext.to_ascii_lowercase();
-                    if let Some(pos) = ext_index
-                        .ordered
-                        .iter()
-                        .position(|e| e.to_ascii_lowercase() == ext_lower)
-                    {
-                        if pos < palette.len() {
-                            return palette[pos];
-                        }
-                    }
-                }
-            }
-            FALLBACK_COLOR
+            traversal
+                .tree
+                .node_weight(tiles[tile_idx].node)
+                .and_then(|entry| ext_index.color_of(entry, &palette))
+                .unwrap_or(FALLBACK_COLOR)
         },
         width,
         height,
@@ -196,24 +188,10 @@ fn run_render(path: &PathBuf, output: &PathBuf, width: u32, height: u32) -> Resu
 }
 
 fn scan_directory(path: &Path) -> Result<(Traversal, rustdirstat::TraversalStats)> {
-    let opts = WalkOptions::default();
-    let mut traversal = Traversal::new();
-
-    let mut bg = BackgroundTraversal::start(
-        traversal.root_index,
-        &opts,
-        vec![path.to_path_buf()],
-        false,
-        true,
+    let output = scan(
+        &WalkOptions::default(),
+        &[path.to_path_buf()],
+        &ScanProgress::default(),
     )?;
-
-    while let Ok(event) = bg.event_rx.recv() {
-        if let Some(finished) = bg.integrate_traversal_event(&mut traversal, event) {
-            if finished {
-                break;
-            }
-        }
-    }
-
-    Ok((traversal, bg.stats))
+    Ok((Traversal::from_scan(output.roots), output.stats))
 }

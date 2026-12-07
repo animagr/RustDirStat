@@ -1,12 +1,16 @@
+mod background;
 mod crossdev;
+mod entry;
 mod inodefilter;
 mod traverse;
 mod walk;
 
-pub use traverse::{
-    BackgroundTraversal, EntryData, Traversal, TraversalEvent, TraversalStats, Tree, TreeIndex,
+pub use background::BackgroundTraversal;
+pub use entry::{EntryData, ScannedEntry};
+pub use traverse::{Traversal, Tree, TreeIndex};
+pub use walk::{
+    scan, ByteFormat, ScanError, ScanOutput, ScanProgress, TraversalStats, WalkOptions, WalkResult,
 };
-pub use walk::{ByteFormat, TraversalSorting, WalkOptions, WalkResult};
 
 pub(crate) fn get_entry_or_panic(tree: &Tree, node_idx: TreeIndex) -> &EntryData {
     tree.node_weight(node_idx)

@@ -67,6 +67,13 @@ impl Surface {
     }
 }
 
+/// Shades `tiles` (as laid out by [`squarify`](super::squarify)) into a `width` x `height`
+/// RGBA image, row by row. `color_of` gives the base color of the tile at a position in
+/// the list; it is only asked about tiles that are drawn.
+///
+/// Only the tiles that are not divided further are drawn, each exactly once, so the cost
+/// grows with the number of pixels and tiles and not with how deep the tree is. Pixels
+/// no tile covers are left transparent.
 pub fn render_cushions<F>(
     tiles: &[Tile],
     color_of: F,
@@ -75,81 +82,91 @@ pub fn render_cushions<F>(
     options: &CushionOptions,
 ) -> Vec<u8>
 where
-    F: Fn(usize) -> [u8; 3] + Sync,
+    F: Fn(usize) -> [u8; 3],
 {
-    let mut pixels = vec![0u8; (width * height * 4) as usize];
-    let (lx, ly, lz) = options.normalized_light();
+    let mut pixels = vec![0u8; width as usize * height as usize * BYTES_PER_PIXEL];
+    let light = options.normalized_light();
+    let surfaces = compute_surfaces(tiles, options);
 
-    let leaf_tiles: Vec<_> = tiles
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| t.rect.width >= 1.0 && t.rect.height >= 1.0)
-        .collect();
-
-    for (tile_idx, tile) in leaf_tiles {
-        let color = color_of(tile_idx);
-        let mut surface = Surface::default();
-
-        compute_surface_for_tile(tiles, tile_idx, options, &mut surface);
-
+    for (tile_idx, tile) in tiles.iter().enumerate() {
+        if !tile.is_leaf() {
+            continue;
+        }
+        let Some(area) = PixelArea::of(&tile.rect, width, height) else {
+            continue;
+        };
         draw_cushion_tile(
             &mut pixels,
             width,
-            height,
-            tile,
-            &surface,
-            color,
+            &area,
+            &surfaces[tile_idx],
+            color_of(tile_idx),
             options,
-            lx,
-            ly,
-            lz,
+            light,
         );
     }
 
     pixels
 }
 
-fn compute_surface_for_tile(
-    tiles: &[Tile],
-    tile_idx: usize,
-    options: &CushionOptions,
-    surface: &mut Surface,
-) {
-    let tile = &tiles[tile_idx];
-    let mut h = options.height;
+const BYTES_PER_PIXEL: usize = 4;
 
-    for ancestor in tiles.iter().take(tile_idx) {
-        if ancestor.depth < tile.depth && contains(&ancestor.rect, &tile.rect) {
-            surface.add_ridge(&ancestor.rect, h);
-            h *= options.scale_factor;
-        }
+/// The cushion surface of every tile: the ridges of all the directories around it plus
+/// its own, each level a little flatter than the one above.
+///
+/// A tile's parent always comes before it in the list, so one pass that starts each tile
+/// from its parent's surface is enough.
+fn compute_surfaces(tiles: &[Tile], options: &CushionOptions) -> Vec<Surface> {
+    let mut surfaces: Vec<Surface> = Vec::with_capacity(tiles.len());
+    for tile in tiles {
+        let mut surface = tile
+            .parent
+            .and_then(|parent| surfaces.get(parent as usize).copied())
+            .unwrap_or_default();
+        let level = i32::try_from(tile.depth).unwrap_or(i32::MAX);
+        surface.add_ridge(
+            &tile.rect,
+            options.height * options.scale_factor.powi(level),
+        );
+        surfaces.push(surface);
     }
-
-    surface.add_ridge(&tile.rect, h);
+    surfaces
 }
 
-fn contains(outer: &Rect, inner: &Rect) -> bool {
-    inner.x >= outer.x
-        && inner.y >= outer.y
-        && inner.x + inner.width <= outer.x + outer.width + 0.01
-        && inner.y + inner.height <= outer.y + outer.height + 0.01
+/// The pixels a tile covers. Edges are rounded to the nearest pixel, so neighbouring
+/// tiles, which share an edge, never overlap or leave a gap.
+struct PixelArea {
+    x_start: u32,
+    x_end: u32,
+    y_start: u32,
+    y_end: u32,
 }
 
-// Per-tile pixel shader: the light vector (lx, ly, lz) and shading options are passed
-// individually for the hot inner loop, and the short math-y names mirror the lambertian
-// formula, so the arg-count and similar-name lints aren't worth restructuring here.
-#[allow(clippy::too_many_arguments, clippy::similar_names)]
+impl PixelArea {
+    /// `None` if the tile rounds to no pixels at all.
+    fn of(rect: &Rect, img_width: u32, img_height: u32) -> Option<Self> {
+        let edge = |position: f64, limit: u32| (position.round().max(0.0) as u32).min(limit);
+        let area = Self {
+            x_start: edge(rect.x, img_width),
+            x_end: edge(rect.x + rect.width, img_width),
+            y_start: edge(rect.y, img_height),
+            y_end: edge(rect.y + rect.height, img_height),
+        };
+        (area.x_start < area.x_end && area.y_start < area.y_end).then_some(area)
+    }
+}
+
+// Per-tile pixel shader. The short math-y names mirror the lambertian formula, so the
+// similar-name lint isn't worth restructuring here.
+#[allow(clippy::similar_names)]
 fn draw_cushion_tile(
     pixels: &mut [u8],
     img_width: u32,
-    img_height: u32,
-    tile: &Tile,
+    area: &PixelArea,
     surface: &Surface,
     color: [u8; 3],
     options: &CushionOptions,
-    lx: f64,
-    ly: f64,
-    lz: f64,
+    (lx, ly, lz): (f64, f64, f64),
 ) {
     let ia = options.ambient_light;
     let is = 1.0 - ia;
@@ -158,15 +175,12 @@ fn draw_cushion_tile(
     let col_g = color[1] as f64;
     let col_b = color[2] as f64;
 
-    let x_start = tile.rect.x.floor().max(0.0) as u32;
-    let y_start = tile.rect.y.floor().max(0.0) as u32;
-    let x_end = ((tile.rect.x + tile.rect.width).ceil() as u32).min(img_width);
-    let y_end = ((tile.rect.y + tile.rect.height).ceil() as u32).min(img_height);
+    for iy in area.y_start..area.y_end {
+        let ny = -(2.0 * surface.s1 * (iy as f64 + 0.5) + surface.s3);
+        let row_start = iy as usize * img_width as usize;
 
-    for iy in y_start..y_end {
-        for ix in x_start..x_end {
+        for ix in area.x_start..area.x_end {
             let nx = -(2.0 * surface.s0 * (ix as f64 + 0.5) + surface.s2);
-            let ny = -(2.0 * surface.s1 * (iy as f64 + 0.5) + surface.s3);
 
             let cosa = (nx * lx + ny * ly + lz) / (nx * nx + ny * ny + 1.0).sqrt();
             let cosa = cosa.min(1.0);
@@ -183,7 +197,7 @@ fn draw_cushion_tile(
 
             normalize_color(&mut red, &mut green, &mut blue);
 
-            let idx = ((iy * img_width + ix) * 4) as usize;
+            let idx = (row_start + ix as usize) * BYTES_PER_PIXEL;
             pixels[idx] = red as u8;
             pixels[idx + 1] = green as u8;
             pixels[idx + 2] = blue as u8;

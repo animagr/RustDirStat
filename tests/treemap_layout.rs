@@ -2,8 +2,8 @@
 
 mod common;
 
-use common::sample_tree;
-use rustdirstat::{hit_test, squarify, Rect, Tile};
+use common::{nested_tree, sample_tree};
+use rustdirstat::{find_tile, hit_test, hit_test_index, squarify, Rect, Tile};
 
 const W: f64 = 100.0;
 const H: f64 = 100.0;
@@ -92,4 +92,69 @@ fn hit_test_returns_topmost_tile() {
 fn hit_test_outside_bounds_is_none() {
     let tiles = sample_tiles();
     assert_eq!(hit_test(&tiles, W + 10.0, H + 10.0), None);
+}
+
+#[test]
+fn child_tiles_follow_their_parent_and_sit_together() {
+    let (tree, root) = nested_tree();
+    let tiles = squarify(&tree, root, Rect::new(0.0, 0.0, W, H));
+
+    // root, big.iso, sub, x.log and y.log.
+    assert_eq!(tiles.len(), 5);
+    assert!(tiles[0].parent.is_none());
+    for (index, tile) in tiles.iter().enumerate() {
+        for child in tile.children() {
+            assert!(child > index, "a tile's children come after it");
+            assert_eq!(tiles[child].parent, Some(index as u32));
+            assert_eq!(tiles[child].depth, tile.depth + 1);
+        }
+        if let Some(parent) = tile.parent {
+            assert!(tiles[parent as usize].children().contains(&index));
+        }
+    }
+
+    let leaves = tiles.iter().filter(|tile| tile.is_leaf()).count();
+    assert_eq!(leaves, 3, "the three files are drawn, the folders are not");
+}
+
+#[test]
+fn hit_test_descends_to_the_file_inside_a_nested_folder() {
+    let (tree, root) = nested_tree();
+    let tiles = squarify(&tree, root, Rect::new(0.0, 0.0, W, H));
+
+    for (index, tile) in tiles.iter().enumerate().filter(|(_, tile)| tile.is_leaf()) {
+        let cx = tile.rect.x + tile.rect.width / 2.0;
+        let cy = tile.rect.y + tile.rect.height / 2.0;
+        assert_eq!(hit_test_index(&tiles, cx, cy), Some(index));
+    }
+}
+
+#[test]
+fn find_tile_follows_the_chain_of_folders_down_to_the_node() {
+    let (tree, root) = nested_tree();
+    let tiles = squarify(&tree, root, Rect::new(0.0, 0.0, W, H));
+    let sub = tiles.iter().find(|tile| tile.depth == 1 && !tile.is_leaf());
+    let sub = sub.expect("the nested folder has a tile");
+    let file = tiles[sub.children().start].node;
+
+    let found = find_tile(&tiles, &[root, sub.node, file]).expect("tile for the file");
+    assert_eq!(tiles[found].node, file);
+
+    // The chain may start above the treemap's top node, as when zoomed in.
+    let outside = file;
+    assert_eq!(find_tile(&tiles, &[outside]), None);
+}
+
+#[test]
+fn a_node_too_small_for_its_own_tile_is_shown_by_its_folder() {
+    let (tree, root) = nested_tree();
+    // One pixel in all: the root is not divided, so it stands in for everything below.
+    let tiles = squarify(&tree, root, Rect::new(0.0, 0.0, 1.0, 1.0));
+    assert_eq!(tiles.len(), 1);
+
+    let sub = tree
+        .neighbors(root)
+        .find(|&node| tree[node].is_directory())
+        .expect("nested folder");
+    assert_eq!(find_tile(&tiles, &[root, sub]), Some(0));
 }

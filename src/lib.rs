@@ -9,9 +9,10 @@ pub mod treemap;
 pub use gui::RustDirStatApp;
 pub use model::extension_index::{build_extension_index, ExtensionIndex, ExtensionStat};
 pub use scanner::{
-    BackgroundTraversal, EntryData, Traversal, TraversalEvent, TraversalStats, Tree, TreeIndex,
-    WalkOptions,
+    scan, BackgroundTraversal, EntryData, ScanError, ScanOutput, ScanProgress, ScannedEntry,
+    Traversal, TraversalStats, Tree, TreeIndex, WalkOptions,
 };
 pub use treemap::{
-    get_palette, hit_test, render_cushions, squarify, CushionOptions, Rect, Tile, FALLBACK_COLOR,
+    find_tile, get_palette, hit_test, hit_test_index, render_cushions, squarify, CushionOptions,
+    Rect, Tile, FALLBACK_COLOR,
 };

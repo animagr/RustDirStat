@@ -1,16 +1,19 @@
+use super::format::format_size;
+use super::scan_data::ScanData;
+use super::tree_panel::{TreeAction, TreePanel};
+use super::treemap_view::TreemapView;
 use crate::fsops::{delete_recursive, trash_path};
-use crate::model::extension_index::{build_extension_index, ExtensionIndex};
-use crate::scanner::{BackgroundTraversal, Traversal, TraversalStats, TreeIndex, WalkOptions};
-use crate::treemap::{
-    get_palette, hit_test, render_cushions, squarify, CushionOptions, Rect, Tile,
+use crate::model::extension_index::build_extension_index;
+use crate::scanner::{
+    BackgroundTraversal, ScanError, ScanOutput, ScannedEntry, Traversal, TraversalStats, TreeIndex,
+    WalkOptions,
 };
-use crate::FALLBACK_COLOR;
+use crate::treemap::get_palette;
 
 use eframe::egui;
-use petgraph::Direction;
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 enum PendingAction {
@@ -18,31 +21,46 @@ enum PendingAction {
     Delete(PathBuf, TreeIndex),
 }
 
-const TREEMAP_UPDATE_INTERVAL: Duration = Duration::from_millis(100);
+/// How often the window looks in on a running scan to update the counters it shows.
+const SCAN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const LEFT_PANEL_WIDTH: f32 = 300.0;
 const LEFT_PANEL_MAX_WIDTH: f32 = 500.0;
 const RIGHT_PANEL_WIDTH: f32 = 200.0;
+/// Added to the status message when the tree may no longer match what is on disk.
+const STALE_VIEW_HINT: &str = " (rescan to bring the view up to date)";
+/// Added to the status message when deleting stopped at an error. A folder is deleted
+/// piece by piece, so part of it can be gone by then.
+const PARTIAL_DELETE_HINT: &str =
+    " (some of it may already be deleted; rescan to bring the view up to date)";
+
+/// What the scan thread hands over after a full scan: everything the window shows.
+#[derive(Debug)]
+struct FullScan {
+    data: ScanData,
+    stats: TraversalStats,
+}
+
+/// What the scan thread hands over after rescanning one folder.
+#[derive(Debug)]
+struct FolderScan {
+    folder: Option<ScannedEntry>,
+    stats: TraversalStats,
+}
 
 #[derive(Debug, Default)]
 enum ScanState {
     #[default]
     Idle,
     Scanning {
-        bg: BackgroundTraversal,
-        traversal: Traversal,
+        bg: BackgroundTraversal<FullScan>,
     },
     PartialRescan {
-        bg: BackgroundTraversal,
-        partial_traversal: Traversal,
-        main_traversal: Traversal,
+        bg: BackgroundTraversal<FolderScan>,
+        data: Arc<ScanData>,
         target_node: TreeIndex,
-        ext_index: ExtensionIndex,
     },
     Complete {
-        traversal: Traversal,
-        #[allow(dead_code)]
-        stats: TraversalStats,
-        ext_index: ExtensionIndex,
+        data: Arc<ScanData>,
     },
 }
 
@@ -50,19 +68,10 @@ enum ScanState {
 pub struct RustDirStatApp {
     scan_state: ScanState,
     current_path: Option<PathBuf>,
-    treemap_texture: Option<egui::TextureHandle>,
-    /// Cached cushion-shaded RGBA pixels without the selection highlight, so a
-    /// selection-only change can re-overlay the highlight without re-shading.
-    base_pixels: Option<Vec<u8>>,
-    tiles: Vec<Tile>,
-    palette: Vec<[u8; 3]>,
-    last_size: (u32, u32),
-    pending_size: (u32, u32),
-    resize_started: Instant,
+    treemap: TreemapView,
+    tree_panel: TreePanel,
     status_message: String,
     selected_node: Option<TreeIndex>,
-    prev_selected_node: Option<TreeIndex>,
-    expanded_nodes: HashSet<TreeIndex>,
     hovered_node: Option<TreeIndex>,
     pending_action: Option<PendingAction>,
     show_confirm_dialog: bool,
@@ -74,17 +83,10 @@ impl Default for RustDirStatApp {
         Self {
             scan_state: ScanState::Idle,
             current_path: None,
-            treemap_texture: None,
-            base_pixels: None,
-            tiles: Vec::new(),
-            palette: get_palette(),
-            last_size: (0, 0),
-            pending_size: (0, 0),
-            resize_started: Instant::now(),
+            treemap: TreemapView::new(get_palette()),
+            tree_panel: TreePanel::default(),
             status_message: String::from("Ready. Click 'Open Folder' to scan a directory."),
             selected_node: None,
-            prev_selected_node: None,
-            expanded_nodes: HashSet::new(),
             hovered_node: None,
             pending_action: None,
             show_confirm_dialog: false,
@@ -94,30 +96,59 @@ impl Default for RustDirStatApp {
 }
 
 impl RustDirStatApp {
+    /// Creates the app. With `initial_path`, that folder is scanned right away.
     #[must_use]
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
-        Self::default()
+    pub fn new(_cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
+        let mut app = Self::default();
+        if let Some(path) = initial_path {
+            app.open_initial_path(&path);
+        }
+        app
+    }
+
+    /// Scans the folder named on the command line, or says why it cannot be scanned.
+    fn open_initial_path(&mut self, path: &Path) {
+        match std::fs::metadata(path) {
+            // An absolute path, so that the tree and the paths shown do not depend on the
+            // folder the program was started from.
+            Ok(_) => self.start_scan(std::path::absolute(path).unwrap_or(path.to_path_buf())),
+            Err(e) => {
+                self.status_message = format!("Cannot scan {}: {e}", path.display());
+            }
+        }
+    }
+
+    /// The scan on screen, if there is one.
+    fn data(&self) -> Option<&Arc<ScanData>> {
+        match &self.scan_state {
+            ScanState::Complete { data } | ScanState::PartialRescan { data, .. } => Some(data),
+            ScanState::Idle | ScanState::Scanning { .. } => None,
+        }
     }
 
     fn start_scan(&mut self, path: PathBuf) {
-        let opts = WalkOptions::default();
-        let traversal = Traversal::new();
+        // The tree and the file types are built on the scan thread too, so the window
+        // gets everything it shows in one piece.
+        let finish = |output: ScanOutput| {
+            let traversal = Traversal::from_scan(output.roots);
+            let ext_index = build_extension_index(&traversal.tree, traversal.root_index);
+            FullScan {
+                data: ScanData {
+                    traversal,
+                    ext_index,
+                },
+                stats: output.stats,
+            }
+        };
 
-        match BackgroundTraversal::start(
-            traversal.root_index,
-            &opts,
-            vec![path.clone()],
-            false,
-            true,
-        ) {
+        match BackgroundTraversal::start(&WalkOptions::default(), vec![path.clone()], finish) {
             Ok(bg) => {
                 self.current_path = Some(path);
-                self.treemap_texture = None;
-                self.base_pixels = None;
-                self.tiles.clear();
+                self.treemap.reset();
+                self.tree_panel.reset();
                 self.selected_node = None;
-                self.expanded_nodes.clear();
-                self.scan_state = ScanState::Scanning { bg, traversal };
+                self.hovered_node = None;
+                self.scan_state = ScanState::Scanning { bg };
                 self.status_message = String::from("Scanning...");
             }
             Err(e) => {
@@ -127,495 +158,178 @@ impl RustDirStatApp {
     }
 
     fn start_partial_rescan(&mut self, path: &Path, target_node: TreeIndex) {
-        let (main_traversal, ext_index) = match std::mem::take(&mut self.scan_state) {
-            ScanState::Complete {
-                traversal,
-                ext_index,
-                ..
-            } => (traversal, ext_index),
-            other => {
-                self.scan_state = other;
-                return;
-            }
+        let ScanState::Complete { data } = &self.scan_state else {
+            return;
         };
+        let data = Arc::clone(data);
 
-        let opts = WalkOptions::default();
-        let partial_traversal = Traversal::new();
-
-        match BackgroundTraversal::start(
-            partial_traversal.root_index,
-            &opts,
-            vec![path.to_path_buf()],
-            false,
-            true,
-        ) {
+        let finish = |output: ScanOutput| FolderScan {
+            folder: output.roots.into_iter().next(),
+            stats: output.stats,
+        };
+        match BackgroundTraversal::start(&WalkOptions::default(), vec![path.to_path_buf()], finish)
+        {
             Ok(bg) => {
                 self.status_message = format!("Rescanning: {}", path.display());
                 self.scan_state = ScanState::PartialRescan {
                     bg,
-                    partial_traversal,
-                    main_traversal,
+                    data,
                     target_node,
-                    ext_index,
                 };
             }
             Err(e) => {
                 self.status_message = format!("Failed to start rescan: {e}");
-                self.scan_state = ScanState::Complete {
-                    traversal: main_traversal,
-                    stats: TraversalStats::default(),
-                    ext_index,
-                };
             }
         }
     }
 
-    fn process_scan_events(&mut self, ctx: &egui::Context) {
-        self.process_full_scan_events(ctx);
-        self.process_partial_scan_events(ctx);
+    /// Looks in on a running scan: updates the counters, or takes over its result.
+    fn poll_scan(&mut self, ctx: &egui::Context) {
+        match &self.scan_state {
+            ScanState::Scanning { bg } => {
+                if let Some(result) = bg.try_finish() {
+                    self.finish_full_scan(result);
+                    return;
+                }
+                let progress = bg.progress();
+                self.status_message = format!(
+                    "Scanning... {} entries, {} errors",
+                    progress.entries(),
+                    progress.io_errors()
+                );
+            }
+            ScanState::PartialRescan { bg, .. } => {
+                if let Some(result) = bg.try_finish() {
+                    self.finish_partial_rescan(result);
+                    return;
+                }
+                self.status_message = format!("Rescanning... {} entries", bg.progress().entries());
+            }
+            ScanState::Idle | ScanState::Complete { .. } => return,
+        }
+        ctx.request_repaint_after(SCAN_POLL_INTERVAL);
     }
 
-    fn process_full_scan_events(&mut self, ctx: &egui::Context) {
-        let should_finish = match &mut self.scan_state {
-            ScanState::Scanning { bg, traversal, .. } => {
-                let mut finished = false;
-
-                while let Ok(event) = bg.event_rx.try_recv() {
-                    if let Some(done) = bg.integrate_traversal_event(traversal, event) {
-                        if done {
-                            finished = true;
-                            break;
-                        }
-                    }
-                }
-
-                if !finished {
-                    self.status_message = format!(
-                        "Scanning... {} entries, {} errors",
-                        bg.stats.entries_traversed, bg.stats.io_errors
-                    );
-
-                    ctx.request_repaint_after(Duration::from_millis(50));
-                }
-
-                finished
-            }
-            _ => false,
-        };
-
-        if should_finish {
-            if let ScanState::Scanning { bg, traversal, .. } =
-                std::mem::replace(&mut self.scan_state, ScanState::Idle)
-            {
-                let stats = bg.stats;
-                let ext_index = build_extension_index(&traversal.tree, traversal.root_index);
-
+    fn finish_full_scan(&mut self, result: Result<FullScan, ScanError>) {
+        match result {
+            Ok(FullScan { data, stats }) => {
                 self.status_message = format!(
-                    "Complete: {} entries, {} bytes, {:.2}s",
+                    "Complete: {} entries, {} bytes, {:.2}s{}",
                     stats.entries_traversed,
                     stats.total_bytes.unwrap_or(0),
-                    stats.elapsed.map_or(0.0, |d| d.as_secs_f64())
+                    stats.elapsed.map_or(0.0, |d| d.as_secs_f64()),
+                    unreadable_note(stats.io_errors)
                 );
-
-                self.treemap_texture = None;
-                self.base_pixels = None;
-                self.expanded_nodes.insert(traversal.root_index);
-
+                self.treemap.reset();
+                self.tree_panel.reset();
+                // Start with the scanned folder open.
+                for scanned in data.traversal.children(data.traversal.root_index) {
+                    self.tree_panel.expand(scanned);
+                }
                 self.scan_state = ScanState::Complete {
-                    traversal,
-                    stats,
-                    ext_index,
+                    data: Arc::new(data),
                 };
+            }
+            Err(e) => {
+                self.status_message = format!("Scan failed: {e}");
+                self.scan_state = ScanState::Idle;
             }
         }
     }
 
-    fn process_partial_scan_events(&mut self, ctx: &egui::Context) {
-        let should_finish = match &mut self.scan_state {
-            ScanState::PartialRescan {
-                bg,
-                partial_traversal,
-                ..
-            } => {
-                let mut finished = false;
-
-                while let Ok(event) = bg.event_rx.try_recv() {
-                    if let Some(done) = bg.integrate_traversal_event(partial_traversal, event) {
-                        if done {
-                            finished = true;
-                            break;
-                        }
-                    }
-                }
-
-                if !finished {
-                    self.status_message =
-                        format!("Rescanning... {} entries", bg.stats.entries_traversed);
-
-                    ctx.request_repaint_after(Duration::from_millis(50));
-                }
-
-                finished
-            }
-            _ => false,
+    fn finish_partial_rescan(&mut self, result: Result<FolderScan, ScanError>) {
+        let ScanState::PartialRescan {
+            mut data,
+            target_node,
+            ..
+        } = std::mem::take(&mut self.scan_state)
+        else {
+            return;
         };
 
-        if should_finish {
-            if let ScanState::PartialRescan {
-                bg,
-                partial_traversal,
-                mut main_traversal,
-                target_node,
-                ..
-            } = std::mem::replace(&mut self.scan_state, ScanState::Idle)
-            {
-                self.merge_partial_scan(&mut main_traversal, target_node, &partial_traversal);
-
-                let ext_index =
-                    build_extension_index(&main_traversal.tree, main_traversal.root_index);
-
+        match result {
+            // A folder whose listing failed comes back empty and flagged. What is known
+            // about it is kept then, instead of being replaced by nothing.
+            Ok(FolderScan {
+                folder: Some(folder),
+                stats,
+            }) if folder.data.is_dir && !folder.data.metadata_io_error => {
+                self.replace_folder(&mut data, target_node, folder);
                 self.status_message = format!(
-                    "Rescan complete: {} entries, {:.2}s",
-                    bg.stats.entries_traversed,
-                    bg.stats.elapsed.map_or(0.0, |d| d.as_secs_f64())
+                    "Rescan complete: {} entries, {:.2}s{}",
+                    stats.entries_traversed,
+                    stats.elapsed.map_or(0.0, |d| d.as_secs_f64()),
+                    unreadable_note(stats.io_errors)
                 );
-
-                self.treemap_texture = None;
-                self.base_pixels = None;
-
-                self.scan_state = ScanState::Complete {
-                    traversal: main_traversal,
-                    stats: bg.stats,
-                    ext_index,
-                };
+            }
+            Ok(_) => {
+                self.status_message =
+                    String::from("Rescan failed: the folder could not be read any more.");
+            }
+            Err(e) => {
+                self.status_message = format!("Rescan failed: {e}");
             }
         }
+        self.scan_state = ScanState::Complete { data };
     }
 
-    fn merge_partial_scan(
+    /// Puts the freshly scanned contents of the folder at `target` in place of the old.
+    fn replace_folder(
         &mut self,
-        main: &mut Traversal,
-        target_node: TreeIndex,
-        partial: &Traversal,
+        data: &mut Arc<ScanData>,
+        target: TreeIndex,
+        folder: ScannedEntry,
     ) {
-        fn remove_subtree(tree: &mut crate::scanner::Tree, node: TreeIndex) {
-            let children: Vec<_> = tree.neighbors_directed(node, Direction::Outgoing).collect();
-            for c in children {
-                remove_subtree(tree, c);
-            }
-            tree.remove_node(node);
+        self.treemap.tree_will_change();
+        self.tree_panel
+            .forget_subtree(&data.traversal, target, false);
+        // Nodes below the folder are about to be replaced, so nothing may point at them.
+        let is_below = |node: TreeIndex| node != target && data.traversal.is_within(node, target);
+        if self.selected_node.is_some_and(is_below) {
+            self.selected_node = None;
         }
+        self.hovered_node = None;
 
-        fn copy_subtree(
-            src: &crate::scanner::Tree,
-            dst: &mut crate::scanner::Tree,
-            src_node: TreeIndex,
-            dst_parent: TreeIndex,
-            node_map: &mut std::collections::HashMap<TreeIndex, TreeIndex>,
-        ) {
-            if let Some(entry) = src.node_weight(src_node) {
-                let new_node = dst.add_node(entry.clone());
-                dst.add_edge(dst_parent, new_node, ());
-                node_map.insert(src_node, new_node);
+        let data = Arc::make_mut(data);
+        data.ext_index.remove_subtree(&data.traversal.tree, target);
+        data.traversal.replace_children(target, folder);
+        data.ext_index.add_subtree(&data.traversal.tree, target);
 
-                let children: Vec<_> = src
-                    .neighbors_directed(src_node, Direction::Outgoing)
-                    .collect();
-                for child in children {
-                    copy_subtree(src, dst, child, new_node, node_map);
-                }
-            }
-        }
-
-        let old_size = main.tree.node_weight(target_node).map_or(0, |e| e.size);
-
-        let children: Vec<_> = main
-            .tree
-            .neighbors_directed(target_node, Direction::Outgoing)
-            .collect();
-        for child in children {
-            remove_subtree(&mut main.tree, child);
-        }
-
-        let partial_root = partial.root_index;
-        let new_size = partial.tree.node_weight(partial_root).map_or(0, |e| e.size);
-
-        let partial_children: Vec<_> = partial
-            .tree
-            .neighbors_directed(partial_root, Direction::Outgoing)
-            .collect();
-
-        let mut node_map = std::collections::HashMap::new();
-
-        for child in partial_children {
-            copy_subtree(
-                &partial.tree,
-                &mut main.tree,
-                child,
-                target_node,
-                &mut node_map,
-            );
-        }
-
-        if let Some(entry) = main.tree.node_weight_mut(target_node) {
-            entry.size = new_size;
-        }
-
-        let size_diff = new_size as i128 - old_size as i128;
-        let mut current = target_node;
-        while let Some(parent) = main
-            .tree
-            .neighbors_directed(current, Direction::Incoming)
-            .next()
-        {
-            if let Some(entry) = main.tree.node_weight_mut(parent) {
-                entry.size = ((entry.size as i128) + size_diff).max(0) as u128;
-            }
-            current = parent;
-        }
-
-        self.expanded_nodes.insert(target_node);
-    }
-
-    fn render_treemap(&mut self, ctx: &egui::Context, width: u32, height: u32) {
-        if width == 0 || height == 0 {
-            return;
-        }
-
-        let (traversal, ext_index) = match &self.scan_state {
-            ScanState::Complete {
-                traversal,
-                ext_index,
-                ..
-            } => (traversal, ext_index),
-            ScanState::PartialRescan {
-                main_traversal,
-                ext_index,
-                ..
-            } => (main_traversal, ext_index),
-            // While scanning (or idle) there is no treemap yet — the tree is still being
-            // built. We wait for the scan to finish and shade it once in the Complete
-            // branch below, rather than re-shading a moving target during the scan.
-            _ => return,
-        };
-
-        let size_changed = self.last_size != (width, height);
-        let selection_changed = self.selected_node != self.prev_selected_node;
-
-        // Defer resize re-renders. While a panel splitter or the window edge is being
-        // dragged, the available size changes every frame; regenerating the treemap
-        // (squarify + cushion shading + GPU upload) on each of those frames saturates
-        // the UI thread and makes the drag feel frozen. The cached texture is stretched
-        // to fill in the meantime, so the resize stays responsive and we only pay for a
-        // crisp re-render once the size settles.
-        if size_changed && self.treemap_texture.is_some() {
-            // Primary case: a mouse button is held (dragging the panel splitter). Wait
-            // for release before re-rendering, no matter how long the drag lasts.
-            let pointer_down = ctx.input(|i| i.pointer.any_down());
-
-            // Fallback for OS window-border resizes, which arrive as a stream of resize
-            // events with no egui pointer-down: re-render once the size holds steady for
-            // TREEMAP_UPDATE_INTERVAL.
-            if (width, height) != self.pending_size {
-                self.pending_size = (width, height);
-                self.resize_started = Instant::now();
-            }
-            let settling = self.resize_started.elapsed() < TREEMAP_UPDATE_INTERVAL;
-
-            if pointer_down || settling {
-                ctx.request_repaint_after(TREEMAP_UPDATE_INTERVAL);
-                return;
-            }
-        }
-
-        // The expensive work is squarify + per-pixel cushion shading; only the tree or
-        // the size changing requires redoing it. Selecting a tile merely overlays a
-        // highlight border, so cache the shaded pixels and re-use them when only the
-        // selection changed — otherwise every click re-shades the whole treemap and lags.
-        let needs_reshade =
-            self.base_pixels.is_none() || self.treemap_texture.is_none() || size_changed;
-
-        if !needs_reshade && !selection_changed {
-            return;
-        }
-
-        self.prev_selected_node = self.selected_node;
-
-        if needs_reshade {
-            let bounds = Rect::new(0.0, 0.0, width as f64, height as f64);
-            self.tiles = squarify(&traversal.tree, traversal.root_index, bounds);
-
-            let options = CushionOptions::default();
-            let palette = &self.palette;
-
-            let pixels = render_cushions(
-                &self.tiles,
-                |tile_idx| tile_color(&self.tiles, tile_idx, traversal, ext_index, palette),
-                width,
-                height,
-                &options,
-            );
-            self.base_pixels = Some(pixels);
-            self.last_size = (width, height);
-        }
-
-        // Overlay the selection highlight on a copy of the cached base, leaving the base
-        // itself clean so the next selection change can reuse it.
-        let mut pixels = self
-            .base_pixels
-            .as_ref()
-            .expect("base_pixels is populated above when needs_reshade")
-            .clone();
-
-        if let Some(selected) = self.selected_node {
-            draw_selection_highlight(&mut pixels, width, height, &self.tiles, selected);
-        }
-
-        let image =
-            egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &pixels);
-        self.treemap_texture =
-            Some(ctx.load_texture("treemap", image, egui::TextureOptions::default()));
+        self.tree_panel.expand(target);
+        self.tree_panel.tree_changed();
     }
 
     fn show_tree_panel(&mut self, ui: &mut egui::Ui) {
-        let traversal = match &self.scan_state {
-            ScanState::Complete { traversal, .. } => traversal,
-            ScanState::PartialRescan { main_traversal, .. } => main_traversal,
-            _ => return,
+        let Some(data) = self.data().cloned() else {
+            return;
         };
+        let can_modify = matches!(self.scan_state, ScanState::Complete { .. });
+        let actions = self
+            .tree_panel
+            .show(ui, &data.traversal, self.selected_node, can_modify);
 
-        let root = traversal.root_index;
-        let tree_data = collect_tree_data(traversal, root, &self.expanded_nodes);
-
-        let mut clicks = Vec::new();
-        let mut toggle_expand = Vec::new();
-        let mut context_actions: Vec<(TreeIndex, &str)> = Vec::new();
-
-        egui::ScrollArea::both().show(ui, |ui| {
-            for item in &tree_data {
-                ui.horizontal(|ui| {
-                    ui.add_space(item.depth as f32 * 16.0);
-
-                    if item.has_children && item.is_dir {
-                        let icon = if item.is_expanded { "▼" } else { "▶" };
-                        if ui.small_button(icon).clicked() {
-                            toggle_expand.push(item.node);
-                        }
-                    } else {
-                        ui.add_space(18.0);
-                    }
-
-                    let is_selected = self.selected_node == Some(item.node);
-                    let response = ui.selectable_label(is_selected, &item.label);
-
-                    if response.clicked() {
-                        clicks.push(item.node);
-                    }
-
-                    response.context_menu(|ui| {
-                        if ui.button("Open in Explorer").clicked() {
-                            context_actions.push((item.node, "explorer"));
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if item.is_dir {
-                            if ui.button("Rescan Folder").clicked() {
-                                context_actions.push((item.node, "rescan"));
-                                ui.close_menu();
-                            }
-                            ui.separator();
-                        }
-                        if ui.button("Move to Trash").clicked() {
-                            context_actions.push((item.node, "trash"));
-                            ui.close_menu();
-                        }
-                        if ui.button("Delete Permanently").clicked() {
-                            context_actions.push((item.node, "delete"));
-                            ui.close_menu();
-                        }
-                    });
-                });
+        for action in actions {
+            if let TreeAction::Select(node) = action {
+                self.selected_node = Some(node);
+                continue;
             }
-        });
-
-        for node in toggle_expand {
-            if self.expanded_nodes.contains(&node) {
-                self.expanded_nodes.remove(&node);
-            } else {
-                self.expanded_nodes.insert(node);
-            }
-        }
-
-        if let Some(node) = clicks.into_iter().last() {
-            self.selected_node = Some(node);
-        }
-
-        for (node, action) in context_actions {
-            if let Some(path) = self.get_node_full_path(node) {
-                match action {
-                    "trash" => {
-                        self.pending_action = Some(PendingAction::Trash(path, node));
-                        self.show_confirm_dialog = true;
-                    }
-                    "delete" => {
-                        self.pending_action = Some(PendingAction::Delete(path, node));
-                        self.show_confirm_dialog = true;
-                    }
-                    "rescan" => {
-                        self.start_partial_rescan(&path, node);
-                    }
-                    "explorer" => {
-                        #[cfg(target_os = "windows")]
-                        {
-                            let _ = std::process::Command::new("explorer.exe")
-                                .arg("/select,")
-                                .arg(&path)
-                                .spawn();
-                        }
-                    }
-                    _ => {}
+            let node = action.node();
+            let Some(path) = data.traversal.path_of(node) else {
+                continue;
+            };
+            match action {
+                TreeAction::Select(_) => {}
+                TreeAction::Trash(_) => {
+                    self.pending_action = Some(PendingAction::Trash(path, node));
+                    self.show_confirm_dialog = true;
                 }
-            }
-        }
-    }
-
-    fn get_node_full_path(&self, node: TreeIndex) -> Option<PathBuf> {
-        let traversal = match &self.scan_state {
-            ScanState::Complete { traversal, .. } => traversal,
-            ScanState::PartialRescan { main_traversal, .. } => main_traversal,
-            _ => return None,
-        };
-
-        let mut path_parts = Vec::new();
-        let mut current = node;
-
-        loop {
-            if let Some(entry) = traversal.tree.node_weight(current) {
-                path_parts.push(entry.name.clone());
-            }
-            match traversal
-                .tree
-                .neighbors_directed(current, Direction::Incoming)
-                .next()
-            {
-                Some(p) => current = p,
-                None => break,
-            }
-        }
-
-        path_parts.reverse();
-        if path_parts.is_empty() {
-            None
-        } else {
-            let mut full_path = PathBuf::new();
-            for part in path_parts {
-                if full_path.as_os_str().is_empty() {
-                    full_path = part;
-                } else {
-                    full_path = full_path.join(part.file_name().unwrap_or(part.as_os_str()));
+                TreeAction::Delete(_) => {
+                    self.pending_action = Some(PendingAction::Delete(path, node));
+                    self.show_confirm_dialog = true;
                 }
+                TreeAction::Rescan(_) => self.start_partial_rescan(&path, node),
+                TreeAction::OpenInExplorer(_) => open_in_explorer(&path),
             }
-            Some(full_path)
         }
     }
 
@@ -720,84 +434,59 @@ impl RustDirStatApp {
         match result {
             Ok(msg) => {
                 self.status_message = format!("{}: {}", msg, path.display());
-                self.remove_node_from_tree(node);
+                self.remove_node_from_tree(path, node);
             }
             Err(e) => {
                 self.status_message = format!("Error: {e}");
-            }
-        }
-    }
-
-    fn remove_node_from_tree(&mut self, node: TreeIndex) {
-        fn remove_subtree(tree: &mut crate::scanner::Tree, node: TreeIndex) {
-            let children: Vec<_> = tree.neighbors_directed(node, Direction::Outgoing).collect();
-            for child in children {
-                remove_subtree(tree, child);
-            }
-            tree.remove_node(node);
-        }
-
-        let ScanState::Complete {
-            traversal,
-            ext_index: old_ext_index,
-            ..
-        } = &mut self.scan_state
-        else {
-            return;
-        };
-
-        let node_size = traversal.tree.node_weight(node).map_or(0, |e| e.size);
-
-        let mut ancestors = Vec::new();
-        let mut current = node;
-        while let Some(parent) = traversal
-            .tree
-            .neighbors_directed(current, Direction::Incoming)
-            .next()
-        {
-            ancestors.push(parent);
-            current = parent;
-        }
-
-        remove_subtree(&mut traversal.tree, node);
-
-        for ancestor in &ancestors {
-            if let Some(entry) = traversal.tree.node_weight_mut(*ancestor) {
-                entry.size = entry.size.saturating_sub(node_size);
-                if let Some(count) = entry.entry_count.as_mut() {
-                    *count = count.saturating_sub(1);
+                if matches!(action, PendingAction::Delete(..)) {
+                    self.status_message.push_str(PARTIAL_DELETE_HINT);
                 }
             }
         }
-
-        *old_ext_index = build_extension_index(&traversal.tree, traversal.root_index);
-
-        if self.selected_node == Some(node) {
-            self.selected_node = None;
-        }
-        self.expanded_nodes.remove(&node);
-        self.treemap_texture = None;
-        self.base_pixels = None;
     }
 
-    fn show_legend_panel(&mut self, ui: &mut egui::Ui) {
-        let (ScanState::Complete { ext_index, .. } | ScanState::PartialRescan { ext_index, .. }) =
-            &self.scan_state
-        else {
+    /// Takes the deleted `node` out of the tree, provided it still stands for `path`.
+    fn remove_node_from_tree(&mut self, path: &Path, node: TreeIndex) {
+        // The tree cannot be changed while a scan is using it, and it may have changed
+        // while the confirmation was on screen: removing whatever now has this index
+        // would take out the wrong entry.
+        let data = match &mut self.scan_state {
+            ScanState::Complete { data }
+                if data.traversal.path_of(node).as_deref() == Some(path) =>
+            {
+                data
+            }
+            _ => {
+                self.status_message.push_str(STALE_VIEW_HINT);
+                return;
+            }
+        };
+
+        self.treemap.tree_will_change();
+        self.tree_panel.forget_subtree(&data.traversal, node, true);
+        let is_removed = |other: TreeIndex| data.traversal.is_within(other, node);
+        if self.selected_node.is_some_and(is_removed) {
+            self.selected_node = None;
+        }
+        self.hovered_node = None;
+
+        let data = Arc::make_mut(data);
+        data.ext_index.remove_subtree(&data.traversal.tree, node);
+        data.traversal.remove_subtree(node);
+    }
+
+    fn show_legend_panel(&self, ui: &mut egui::Ui) {
+        let Some(data) = self.data() else {
             return;
         };
+        let ext_index = &data.ext_index;
+        let palette = self.treemap.palette();
 
         ui.heading("Extensions");
         ui.separator();
 
         egui::ScrollArea::vertical().show(ui, |ui| {
-            for (i, ext) in ext_index
-                .ordered
-                .iter()
-                .take(self.palette.len())
-                .enumerate()
-            {
-                let color = self.palette[i];
+            for (ext, color) in ext_index.ordered.iter().zip(palette) {
                 let stat = ext_index.by_ext.get(ext);
 
                 ui.horizontal(|ui| {
@@ -830,248 +519,63 @@ impl RustDirStatApp {
         });
     }
 
-    fn handle_treemap_click(&mut self, pos: egui::Pos2, rect: egui::Rect) {
-        let x = (pos.x - rect.left()) as f64;
-        let y = (pos.y - rect.top()) as f64;
-
-        if let Some(node) = hit_test(&self.tiles, x, y) {
-            self.selected_node = Some(node);
-            self.expand_to_node(node);
-        }
-    }
-
-    fn expand_to_node(&mut self, node: TreeIndex) {
-        let ScanState::Complete { traversal, .. } = &self.scan_state else {
+    fn show_treemap_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(data) = self.data().cloned() else {
+            if matches!(self.scan_state, ScanState::Scanning { .. }) {
+                ui.centered_and_justified(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Scanning...");
+                    });
+                });
+            }
             return;
         };
 
-        let mut current = node;
-        loop {
-            let parent = traversal
-                .tree
-                .neighbors_directed(current, Direction::Incoming)
-                .next();
-            match parent {
-                Some(p) => {
-                    self.expanded_nodes.insert(p);
-                    current = p;
-                }
-                None => break,
-            }
+        let output = self.treemap.show(ui, &data, self.selected_node);
+        self.hovered_node = output.hovered;
+        if let Some(node) = output.clicked {
+            self.selected_node = Some(node);
+            self.tree_panel.reveal(&data.traversal, node);
         }
     }
 
-    fn get_hovered_path(&self) -> Option<PathBuf> {
-        let traversal = match &self.scan_state {
-            ScanState::Complete { traversal, .. } => traversal,
-            ScanState::PartialRescan { main_traversal, .. } => main_traversal,
-            _ => return None,
-        };
-
-        let node = self.hovered_node?;
-        let mut path_parts = Vec::new();
-        let mut current = node;
-
-        loop {
-            if let Some(entry) = traversal.tree.node_weight(current) {
-                path_parts.push(entry.name.clone());
-            }
-            match traversal
-                .tree
-                .neighbors_directed(current, Direction::Incoming)
-                .next()
-            {
-                Some(p) => current = p,
-                None => break,
-            }
-        }
-
-        path_parts.reverse();
-        if path_parts.is_empty() {
-            None
-        } else {
-            let mut full_path = PathBuf::new();
-            for part in path_parts {
-                if full_path.as_os_str().is_empty() {
-                    full_path = part;
-                } else {
-                    full_path = full_path.join(part.file_name().unwrap_or(part.as_os_str()));
-                }
-            }
-            Some(full_path)
-        }
+    fn hovered_path(&self) -> Option<PathBuf> {
+        self.data()?.traversal.path_of(self.hovered_node?)
     }
 }
 
-struct TreeItem {
-    node: TreeIndex,
-    label: String,
-    depth: usize,
-    is_dir: bool,
-    is_expanded: bool,
-    has_children: bool,
-}
-
-fn collect_tree_data(
-    traversal: &Traversal,
-    root: TreeIndex,
-    expanded: &HashSet<TreeIndex>,
-) -> Vec<TreeItem> {
-    let mut items = Vec::new();
-    collect_tree_node(traversal, root, 0, expanded, &mut items);
-    items
-}
-
-fn collect_tree_node(
-    traversal: &Traversal,
-    node: TreeIndex,
-    depth: usize,
-    expanded: &HashSet<TreeIndex>,
-    items: &mut Vec<TreeItem>,
-) {
-    let Some(entry) = traversal.tree.node_weight(node) else {
-        return;
-    };
-
-    let is_dir = entry.is_dir || entry.entry_count.is_some();
-    let is_expanded = expanded.contains(&node);
-
-    let children: Vec<_> = traversal
-        .tree
-        .neighbors_directed(node, Direction::Outgoing)
-        .collect();
-    let has_children = !children.is_empty();
-
-    let name = entry.name.file_name().map_or_else(
-        || entry.name.to_string_lossy().to_string(),
-        |n| n.to_string_lossy().to_string(),
-    );
-
-    let label = format!("{} ({})", name, format_size(entry.size));
-
-    items.push(TreeItem {
-        node,
-        label,
-        depth,
-        is_dir,
-        is_expanded,
-        has_children,
-    });
-
-    if is_expanded && has_children {
-        let mut sorted_children: Vec<_> = children
-            .into_iter()
-            .filter_map(|idx| traversal.tree.node_weight(idx).map(|e| (idx, e.size)))
-            .collect();
-        sorted_children.sort_by_key(|&(_, size)| std::cmp::Reverse(size));
-
-        for (child_idx, _) in sorted_children {
-            collect_tree_node(traversal, child_idx, depth + 1, expanded, items);
-        }
-    }
-}
-
-fn draw_selection_highlight(
-    pixels: &mut [u8],
-    width: u32,
-    height: u32,
-    tiles: &[Tile],
-    selected: TreeIndex,
-) {
-    let Some(tile) = tiles.iter().find(|t| t.node == selected) else {
-        return;
-    };
-
-    let x1 = (tile.rect.x as u32).min(width.saturating_sub(1));
-    let y1 = (tile.rect.y as u32).min(height.saturating_sub(1));
-    let x2 = ((tile.rect.x + tile.rect.width) as u32).min(width);
-    let y2 = ((tile.rect.y + tile.rect.height) as u32).min(height);
-
-    let highlight_color = [255u8, 255, 255, 255];
-    let border_width = 2u32;
-
-    for x in x1..x2 {
-        for b in 0..border_width {
-            if y1 + b < height {
-                let idx = ((y1 + b) * width + x) as usize * 4;
-                if idx + 3 < pixels.len() {
-                    pixels[idx..idx + 4].copy_from_slice(&highlight_color);
-                }
-            }
-            if y2 > b && y2 - 1 - b < height {
-                let idx = ((y2 - 1 - b) * width + x) as usize * 4;
-                if idx + 3 < pixels.len() {
-                    pixels[idx..idx + 4].copy_from_slice(&highlight_color);
-                }
-            }
-        }
-    }
-
-    for y in y1..y2 {
-        for b in 0..border_width {
-            if x1 + b < width {
-                let idx = (y * width + x1 + b) as usize * 4;
-                if idx + 3 < pixels.len() {
-                    pixels[idx..idx + 4].copy_from_slice(&highlight_color);
-                }
-            }
-            if x2 > b && x2 - 1 - b < width {
-                let idx = (y * width + x2 - 1 - b) as usize * 4;
-                if idx + 3 < pixels.len() {
-                    pixels[idx..idx + 4].copy_from_slice(&highlight_color);
-                }
-            }
-        }
-    }
-}
-
-fn tile_color(
-    tiles: &[Tile],
-    tile_idx: usize,
-    traversal: &Traversal,
-    ext_index: &ExtensionIndex,
-    palette: &[[u8; 3]],
-) -> [u8; 3] {
-    let node = tiles[tile_idx].node;
-    if let Some(entry) = traversal.tree.node_weight(node) {
-        if let Some(ext) = entry.name.extension() {
-            let ext_lower = ext.to_ascii_lowercase();
-            if let Some(pos) = ext_index
-                .ordered
-                .iter()
-                .position(|e| e.to_ascii_lowercase() == ext_lower)
-            {
-                if pos < palette.len() {
-                    return palette[pos];
-                }
-            }
-        }
-    }
-    FALLBACK_COLOR
-}
-
-fn format_size(bytes: u128) -> String {
-    const KB: u128 = 1024;
-    const MB: u128 = KB * 1024;
-    const GB: u128 = MB * 1024;
-    const TB: u128 = GB * 1024;
-
-    if bytes >= TB {
-        format!("{:.2} TB", bytes as f64 / TB as f64)
-    } else if bytes >= GB {
-        format!("{:.2} GB", bytes as f64 / GB as f64)
-    } else if bytes >= MB {
-        format!("{:.2} MB", bytes as f64 / MB as f64)
-    } else if bytes >= KB {
-        format!("{:.2} KB", bytes as f64 / KB as f64)
+/// The end of a scan's status message that says how much could not be read, if anything.
+fn unreadable_note(io_errors: u64) -> String {
+    if io_errors == 0 {
+        String::new()
     } else {
-        format!("{bytes} B")
+        format!(", {io_errors} could not be read")
     }
+}
+
+fn open_in_explorer(path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer.exe")
+            .arg("/select,")
+            .arg(path)
+            .spawn();
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = path;
 }
 
 impl eframe::App for RustDirStatApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.process_scan_events(ctx);
+        self.ui(ctx);
+    }
+}
+
+impl RustDirStatApp {
+    /// One frame of the whole window.
+    fn ui(&mut self, ctx: &egui::Context) {
+        self.poll_scan(ctx);
         self.show_confirm_dialog(ctx);
         self.show_about_dialog(ctx);
 
@@ -1107,7 +611,7 @@ impl eframe::App for RustDirStatApp {
             ui.horizontal(|ui| {
                 ui.label(&self.status_message);
 
-                if let Some(path) = self.get_hovered_path() {
+                if let Some(path) = self.hovered_path() {
                     ui.separator();
                     ui.label(path.display().to_string());
                 }
@@ -1130,48 +634,257 @@ impl eframe::App for RustDirStatApp {
             });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            let available = ui.available_size();
-            let width = available.x as u32;
-            let height = available.y as u32;
-
-            if width > 0 && height > 0 {
-                self.render_treemap(ctx, width, height);
-
-                if let Some(texture) = &self.treemap_texture {
-                    let image_rect = ui.available_rect_before_wrap();
-
-                    let image = egui::Image::new(egui::load::SizedTexture::new(
-                        texture.id(),
-                        egui::vec2(width as f32, height as f32),
-                    ))
-                    .sense(egui::Sense::click());
-
-                    let response = ui.add(image);
-
-                    if response.clicked() {
-                        if let Some(pos) = response.interact_pointer_pos() {
-                            self.handle_treemap_click(pos, image_rect);
-                        }
-                    }
-
-                    if response.hovered() {
-                        if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
-                            let x = (pos.x - image_rect.left()) as f64;
-                            let y = (pos.y - image_rect.top()) as f64;
-                            self.hovered_node = hit_test(&self.tiles, x, y);
-                        }
-                    } else {
-                        self.hovered_node = None;
-                    }
-                } else if matches!(self.scan_state, ScanState::Scanning { .. }) {
-                    ui.centered_and_justified(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label("Scanning...");
-                        });
-                    });
-                }
-            }
+            self.show_treemap_panel(ui);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RustDirStatApp, ScanState};
+    use crate::scanner::TreeIndex;
+
+    use eframe::egui;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    const WINDOW: egui::Vec2 = egui::vec2(1280.0, 800.0);
+    const PATIENCE: Duration = Duration::from_secs(20);
+
+    /// Drives the app the way the window does, without a window.
+    struct Harness {
+        app: RustDirStatApp,
+        ctx: egui::Context,
+        root: PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Harness {
+        /// Scans a temporary folder holding `big.bin` (6000 bytes) and `sub` with
+        /// `a.txt` (3000) and `b.txt` (1000), and waits for its treemap.
+        fn scanned() -> Self {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let root = dir.path().to_path_buf();
+            fs::create_dir(root.join("sub")).expect("create sub");
+            fs::write(root.join("big.bin"), vec![0u8; 6000]).expect("write big.bin");
+            fs::write(root.join("sub").join("a.txt"), vec![0u8; 3000]).expect("write a.txt");
+            fs::write(root.join("sub").join("b.txt"), vec![0u8; 1000]).expect("write b.txt");
+
+            let mut app = RustDirStatApp::default();
+            app.start_scan(root.clone());
+            let mut harness = Self {
+                app,
+                ctx: egui::Context::default(),
+                root,
+                _dir: dir,
+            };
+            harness.settle();
+            harness
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, WINDOW)),
+                events,
+                ..egui::RawInput::default()
+            };
+            let _ = self.ctx.run(input, |ctx| self.app.ui(ctx));
+        }
+
+        /// Runs frames until the scan is finished and the treemap shows its result.
+        fn settle(&mut self) {
+            let deadline = Instant::now() + PATIENCE;
+            loop {
+                self.frame(Vec::new());
+                let complete = matches!(self.app.scan_state, ScanState::Complete { .. });
+                if complete && self.app.treemap.is_current() {
+                    // Once more, so everything on screen reflects the final state.
+                    self.frame(Vec::new());
+                    return;
+                }
+                assert!(Instant::now() < deadline, "the app did not settle");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn click(&mut self, pos: egui::Pos2) {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.frame(vec![button(true)]);
+            self.frame(vec![button(false)]);
+            self.frame(Vec::new());
+        }
+
+        fn node(&self, relative: &str) -> TreeIndex {
+            let path = self.path(relative);
+            let data = self.app.data().expect("a finished scan");
+            data.traversal
+                .tree
+                .node_indices()
+                .find(|&node| data.traversal.path_of(node).as_deref() == Some(path.as_path()))
+                .unwrap_or_else(|| panic!("no node for {}", path.display()))
+        }
+
+        fn path(&self, relative: &str) -> PathBuf {
+            relative
+                .split('/')
+                .fold(self.root.clone(), |path, part| path.join(part))
+        }
+
+        fn size_of(&self, relative: &str) -> u128 {
+            let data = self.app.data().expect("a finished scan");
+            data.traversal.tree[self.node(relative)].size
+        }
+
+        fn root_size(&self) -> u128 {
+            let data = self.app.data().expect("a finished scan");
+            data.traversal.tree[data.traversal.root_index].size
+        }
+    }
+
+    fn display(path: &Path) -> String {
+        path.display().to_string()
+    }
+
+    #[test]
+    fn a_scan_ends_with_the_folder_open_and_a_treemap() {
+        let harness = Harness::scanned();
+
+        assert_eq!(harness.root_size(), 10_000);
+        assert!(harness
+            .app
+            .status_message
+            .starts_with("Complete: 5 entries"));
+        // The scanned folder is listed and open; `sub` is listed but closed.
+        let listed = harness.app.tree_panel.listed_nodes();
+        let expected = ["", "big.bin", "sub"].map(|name| harness.node(name));
+        assert_eq!(listed, expected);
+    }
+
+    #[test]
+    fn clicking_a_tile_selects_it_and_reveals_it_in_the_tree() {
+        let mut harness = Harness::scanned();
+        let a_txt = harness.node("sub/a.txt");
+        let centre = harness
+            .app
+            .treemap
+            .tile_centre(a_txt)
+            .expect("a.txt has a tile");
+
+        harness.click(centre);
+
+        assert_eq!(harness.app.selected_node, Some(a_txt));
+        assert_eq!(harness.app.treemap.outlined_node(), Some(a_txt));
+        assert_eq!(harness.app.hovered_node, Some(a_txt));
+        assert_eq!(
+            harness.app.hovered_path().as_deref().map(display),
+            Some(display(&harness.path("sub/a.txt")))
+        );
+        let listed = harness.app.tree_panel.listed_nodes();
+        assert!(listed.contains(&a_txt), "the folder above a.txt was opened");
+    }
+
+    #[test]
+    fn removing_a_deleted_folder_updates_totals_and_the_treemap() {
+        let mut harness = Harness::scanned();
+        let sub = harness.node("sub");
+        harness.app.selected_node = Some(harness.node("sub/b.txt"));
+        let sub_path = harness.path("sub");
+        fs::remove_dir_all(&sub_path).expect("delete sub");
+
+        harness.app.remove_node_from_tree(&sub_path, sub);
+        harness.settle();
+
+        assert_eq!(harness.root_size(), 6000);
+        assert_eq!(harness.app.selected_node, None, "the selection was inside");
+        let data = harness.app.data().expect("a finished scan");
+        assert_eq!(data.ext_index.ordered, ["bin"]);
+        assert_eq!(data.traversal.tree.node_count(), 3);
+    }
+
+    #[test]
+    fn a_node_is_not_removed_if_it_no_longer_stands_for_the_deleted_path() {
+        let mut harness = Harness::scanned();
+        let big = harness.node("big.bin");
+
+        let other_path = harness.path("sub/a.txt");
+        harness.app.remove_node_from_tree(&other_path, big);
+
+        assert_eq!(harness.root_size(), 10_000);
+        assert!(harness.app.status_message.ends_with("up to date)"));
+    }
+
+    #[test]
+    fn a_delete_confirmed_during_a_rescan_says_the_view_is_stale() {
+        let mut harness = Harness::scanned();
+        let big = harness.node("big.bin");
+        let big_path = harness.path("big.bin");
+        let sub_path = harness.path("sub");
+        harness
+            .app
+            .start_partial_rescan(&sub_path, harness.node("sub"));
+
+        harness.app.remove_node_from_tree(&big_path, big);
+
+        assert!(harness.app.status_message.ends_with("up to date)"));
+        harness.settle();
+        assert_eq!(harness.root_size(), 10_000);
+    }
+
+    #[test]
+    fn rescanning_a_folder_that_is_gone_keeps_what_was_known() {
+        let mut harness = Harness::scanned();
+        let sub = harness.node("sub");
+        let sub_path = harness.path("sub");
+        fs::remove_dir_all(&sub_path).expect("delete sub");
+
+        harness.app.start_partial_rescan(&sub_path, sub);
+        harness.settle();
+
+        assert!(harness.app.status_message.starts_with("Rescan failed"));
+        assert_eq!(harness.size_of("sub"), 4000);
+        assert_eq!(harness.root_size(), 10_000);
+    }
+
+    #[test]
+    fn a_missing_start_folder_is_reported_instead_of_scanned() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut app = RustDirStatApp::default();
+
+        app.open_initial_path(&dir.path().join("typo"));
+
+        assert!(matches!(app.scan_state, ScanState::Idle));
+        assert!(app.status_message.starts_with("Cannot scan"));
+    }
+
+    #[test]
+    fn rescanning_a_folder_picks_up_changes_with_correct_paths() {
+        let mut harness = Harness::scanned();
+        let sub = harness.node("sub");
+        fs::remove_file(harness.path("sub/b.txt")).expect("delete b.txt");
+        fs::write(harness.path("sub/new.log"), vec![0u8; 500]).expect("write new.log");
+
+        let sub_path = harness.path("sub");
+        harness.app.start_partial_rescan(&sub_path, sub);
+        assert!(matches!(
+            harness.app.scan_state,
+            ScanState::PartialRescan { .. }
+        ));
+        harness.settle();
+
+        assert!(harness.app.status_message.starts_with("Rescan complete"));
+        assert_eq!(harness.size_of("sub"), 3500);
+        assert_eq!(harness.size_of("sub/new.log"), 500);
+        assert_eq!(harness.root_size(), 9500);
+        let data = harness.app.data().expect("a finished scan");
+        assert_eq!(data.ext_index.ordered, ["bin", "txt", "log"]);
+        // The scanned folder, big.bin, sub, a.txt and new.log, under the nameless root.
+        assert_eq!(data.traversal.tree.node_count(), 6);
     }
 }

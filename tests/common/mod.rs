@@ -50,3 +50,29 @@ pub fn sample_tree() -> (Tree, TreeIndex) {
     tree.add_edge(root, b, ());
     (tree, root)
 }
+
+/// Builds a tree with a nested directory:
+///
+/// ```text
+/// root (dir, 1000)
+/// ├── big.iso        (600)
+/// └── sub (dir, 400)
+///     ├── x.log      (300)
+///     └── y.log      (100)
+/// ```
+///
+/// Returns the tree and the index of its root node.
+#[must_use]
+pub fn nested_tree() -> (Tree, TreeIndex) {
+    let mut tree = Tree::new();
+    let root = tree.add_node(dir(1000));
+    let big = tree.add_node(file("big.iso", 600));
+    let sub = tree.add_node(dir(400));
+    let x = tree.add_node(file("x.log", 300));
+    let y = tree.add_node(file("y.log", 100));
+    tree.add_edge(root, big, ());
+    tree.add_edge(root, sub, ());
+    tree.add_edge(sub, x, ());
+    tree.add_edge(sub, y, ());
+    (tree, root)
+}
